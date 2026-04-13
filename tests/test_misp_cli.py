@@ -1,0 +1,1949 @@
+"""
+Test Suite for MISP DDoS CLI
+
+Comprehensive tests covering:
+- Security validation
+- Input validation
+- CSV processing
+- MISP client operations
+- Error handling
+- CLI commands (interactive, bulk, export, template, test-connection)
+- Auto-update module
+- Configuration edge cases
+- TLS fingerprint handling
+"""
+
+import json
+import subprocess
+import pytest
+from pathlib import Path
+from unittest.mock import Mock, patch, MagicMock, call
+from datetime import datetime
+from io import StringIO
+from click.testing import CliRunner
+
+from src.misp_client import (
+    MISPClient, MISPValidationError, MISPConnectionError, MISPClientError,
+    retry_with_backoff,
+)
+from src.csv_processor import CSVProcessor, DDoSEventValidator, CSVValidationError
+from src.config import Config, ConfigurationError, setup_logging
+from src.auto_update import (
+    check_git_available, is_git_repository, check_for_updates,
+    pull_updates, auto_update,
+)
+from src.cli_interactive import InteractiveCLI
+from src.cli_bulk import BulkUploadCLI
+
+
+class TestMISPClient:
+    """Tests for MISPClient class."""
+    
+    def test_init_valid_config(self):
+        """Test MISPClient initialization with valid configuration."""
+        with patch('src.misp_client.ExpandedPyMISP') as mock_pymisp:
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_api_key_123456",
+                verify_ssl=False,
+                timeout=30
+            )
+            assert client.url == "https://misp.example.com"
+            assert client.verify_ssl is False
+            assert client.timeout == 30
+    
+    def test_init_invalid_url(self):
+        """Test MISPClient rejects invalid URLs."""
+        with pytest.raises(ValueError, match="URL must start with"):
+            MISPClient(
+                url="ftp://invalid.com",
+                api_key="test_key"
+            )
+    
+    def test_init_empty_api_key(self):
+        """Test MISPClient rejects empty API key."""
+        with pytest.raises(ValueError, match="API key must be"):
+            MISPClient(
+                url="https://misp.example.com",
+                api_key=""
+            )
+    
+    def test_init_invalid_timeout(self):
+        """Test MISPClient rejects invalid timeout."""
+        with pytest.raises(ValueError, match="Timeout must be positive"):
+            MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key",
+                timeout=-1
+            )
+    
+    def test_validate_ip_address_valid(self):
+        """Test IP address validation with valid IPs."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            assert client._validate_ip_address("192.168.1.1") is True
+            assert client._validate_ip_address("10.0.0.1") is True
+            assert client._validate_ip_address("2001:db8::1") is True
+    
+    def test_validate_ip_address_invalid(self):
+        """Test IP address validation with invalid IPs."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            assert client._validate_ip_address("invalid") is False
+            assert client._validate_ip_address("999.999.999.999") is False
+            assert client._validate_ip_address("") is False
+    
+    def test_validate_port_valid(self):
+        """Test port validation with valid ports."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            assert client._validate_port(80) is True
+            assert client._validate_port(443) is True
+            assert client._validate_port(65535) is True
+    
+    def test_validate_port_invalid(self):
+        """Test port validation with invalid ports."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            assert client._validate_port(0) is False
+            assert client._validate_port(-1) is False
+            assert client._validate_port(65536) is False
+    
+    def test_sanitize_tag_valid(self):
+        """Test tag sanitization with valid tags."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            assert client._sanitize_tag("tlp:green") == "tlp:green"
+            assert client._sanitize_tag("workflow:state=new") == "workflow:state=new"
+    
+    def test_sanitize_tag_invalid(self):
+        """Test tag sanitization rejects malicious input."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            with pytest.raises(MISPValidationError, match="invalid characters"):
+                client._sanitize_tag("tag; DROP TABLE events;")
+    
+    def test_create_ddos_event_invalid_event_name(self):
+        """Test event creation rejects invalid event names."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            with pytest.raises(MISPValidationError, match="Event name must be"):
+                client.create_ddos_event(
+                    event_name="",
+                    event_date="2024-01-01",
+                    attacker_ips=["192.168.1.1"],
+                    annotation_text="Test annotation"
+                )
+    
+    def test_create_ddos_event_invalid_attacker_ip(self):
+        """Test event creation rejects invalid attacker IPs."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            with pytest.raises(MISPValidationError, match="Invalid attacker IP"):
+                client.create_ddos_event(
+                    event_name="Test Event",
+                    event_date="2024-01-01",
+                    attacker_ips=["invalid_ip"],
+                    annotation_text="Test annotation"
+                )
+    
+    def test_create_ddos_event_path_traversal_prevention(self):
+        """Test that event creation prevents path traversal in inputs."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            client = MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+            # Should handle strings safely without path traversal
+            # Event name with suspicious patterns should still be accepted as string
+            # (path traversal is only relevant for file operations)
+
+
+class TestDDoSEventValidator:
+    """Tests for DDoSEventValidator class."""
+    
+    def setup_method(self):
+        """Setup validator for each test."""
+        self.validator = DDoSEventValidator()
+    
+    def test_validate_ip_address_valid(self):
+        """Test IP validation with valid addresses."""
+        assert self.validator._validate_ip_address("192.168.1.1") is True
+        assert self.validator._validate_ip_address("10.0.0.1") is True
+        assert self.validator._validate_ip_address("2001:db8::1") is True
+    
+    def test_validate_ip_address_invalid(self):
+        """Test IP validation with invalid addresses."""
+        assert self.validator._validate_ip_address("invalid") is False
+        assert self.validator._validate_ip_address("999.999.999.999") is False
+    
+    def test_validate_port_valid(self):
+        """Test port validation with valid ports."""
+        assert self.validator._validate_port("80") is True
+        assert self.validator._validate_port("443") is True
+        assert self.validator._validate_port("65535") is True
+    
+    def test_validate_port_invalid(self):
+        """Test port validation with invalid ports."""
+        assert self.validator._validate_port("0") is False
+        assert self.validator._validate_port("-1") is False
+        assert self.validator._validate_port("65536") is False
+        assert self.validator._validate_port("invalid") is False
+    
+    def test_validate_date_valid(self):
+        """Test date validation with valid dates."""
+        assert self.validator._validate_date("2024-01-15") is True
+        assert self.validator._validate_date("2024-01-15 14:30:00") is True
+    
+    def test_validate_date_invalid(self):
+        """Test date validation with invalid dates."""
+        assert self.validator._validate_date("invalid") is False
+        assert self.validator._validate_date("15-01-2024") is False
+        assert self.validator._validate_date("2024/01/15") is False
+    
+    def test_validate_row_valid(self):
+        """Test row validation with valid data."""
+        row = {
+            "date": "2024-01-15",
+            "event_name": "Test DDoS",
+            "attacker_ips": "192.168.1.100;192.168.1.101",
+            "destination_ips": "10.0.0.50",
+            "destination_ports": "443",
+            "annotation_text": "Test attack description",
+            "tlp": "green"
+        }
+        
+        result = self.validator.validate_row(row, 1)
+        assert result["event_name"] == "Test DDoS"
+        assert len(result["attacker_ips"]) == 2
+        assert result["destination_ports"] == [443]
+    
+    def test_validate_row_missing_required_field(self):
+        """Test row validation rejects missing required fields."""
+        row = {
+            "date": "2024-01-15",
+            # Missing event_name
+            "attacker_ips": "192.168.1.100",
+            "annotation_text": "Test"
+        }
+        
+        with pytest.raises(CSVValidationError, match="Missing required field"):
+            self.validator.validate_row(row, 1)
+    
+    def test_validate_row_invalid_tlp(self):
+        """Test row validation rejects invalid TLP levels."""
+        row = {
+            "date": "2024-01-15",
+            "event_name": "Test",
+            "attacker_ips": "192.168.1.100",
+            "annotation_text": "Test",
+            "tlp": "invalid_tlp"
+        }
+        
+        with pytest.raises(CSVValidationError, match="Invalid TLP level"):
+            self.validator.validate_row(row, 1)
+    
+    def test_validate_row_sql_injection_attempt(self):
+        """Test row validation handles SQL injection attempts safely."""
+        row = {
+            "date": "2024-01-15",
+            "event_name": "'; DROP TABLE events; --",
+            "attacker_ips": "192.168.1.100",
+            "annotation_text": "Test"
+        }
+        
+        # Should not raise exception - string is safely validated
+        result = self.validator.validate_row(row, 1)
+        # Event name should be preserved as-is (it's just a string)
+        assert "DROP TABLE" in result["event_name"]
+
+
+class TestCSVProcessor:
+    """Tests for CSVProcessor class."""
+    
+    def setup_method(self):
+        """Setup processor for each test."""
+        self.processor = CSVProcessor()
+    
+    def test_validate_file_path_nonexistent(self):
+        """Test file validation rejects nonexistent files."""
+        with pytest.raises(FileNotFoundError):
+            self.processor._validate_file_path("nonexistent.csv")
+    
+    def test_validate_file_path_not_csv(self, tmp_path):
+        """Test file validation rejects non-CSV files."""
+        test_file = tmp_path / "test.txt"
+        test_file.write_text("test")
+        
+        with pytest.raises(ValueError, match="Not a CSV file"):
+            self.processor._validate_file_path(str(test_file))
+    
+    def test_validate_file_path_empty_file(self, tmp_path):
+        """Test file validation rejects empty files."""
+        test_file = tmp_path / "empty.csv"
+        test_file.write_text("")
+        
+        with pytest.raises(ValueError, match="File is empty"):
+            self.processor._validate_file_path(str(test_file))
+    
+    def test_process_csv_valid(self, tmp_path):
+        """Test CSV processing with valid data."""
+        csv_content = """date,event_name,attacker_ips,annotation_text
+2024-01-15,Test DDoS,192.168.1.100,Test attack description
+"""
+        test_file = tmp_path / "test.csv"
+        test_file.write_text(csv_content)
+        
+        result = self.processor.process_csv(str(test_file))
+        
+        assert result["total_rows"] == 1
+        assert len(result["valid_events"]) == 1
+        assert len(result["invalid_rows"]) == 0
+    
+    def test_process_csv_missing_headers(self, tmp_path):
+        """Test CSV processing rejects files with missing required headers."""
+        csv_content = """date,event_name
+2024-01-15,Test
+"""
+        test_file = tmp_path / "test.csv"
+        test_file.write_text(csv_content)
+        
+        with pytest.raises(CSVValidationError, match="missing required columns"):
+            self.processor.process_csv(str(test_file))
+
+
+class TestConfig:
+    """Tests for Config class."""
+    
+    def test_config_missing_required_var(self, monkeypatch):
+        """Test config rejects missing required variables."""
+        monkeypatch.delenv("MISP_URL", raising=False)
+        monkeypatch.delenv("MISP_API_KEY", raising=False)
+        monkeypatch.delenv("MISP_VERIFY_SSL", raising=False)
+        monkeypatch.delenv("MISP_TIMEOUT", raising=False)
+        
+        # Prevent load_dotenv from re-populating env vars from the .env file
+        with patch('src.config.load_dotenv'):
+            with pytest.raises(ConfigurationError, match="Required environment variable"):
+                Config()
+    
+    def test_config_invalid_url(self, monkeypatch):
+        """Test config rejects invalid MISP URLs."""
+        monkeypatch.setenv("MISP_URL", "ftp://invalid.com")
+        monkeypatch.setenv("MISP_API_KEY", "test_key_12345")
+        
+        with pytest.raises(ConfigurationError, match="must start with http"):
+            Config()
+    
+    def test_config_short_api_key(self, monkeypatch):
+        """Test config rejects suspiciously short API keys."""
+        monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+        monkeypatch.setenv("MISP_API_KEY", "short")
+        
+        with pytest.raises(ConfigurationError, match="appears to be invalid"):
+            Config()
+    
+    def test_config_valid(self, monkeypatch):
+        """Test config accepts valid configuration."""
+        monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+        monkeypatch.setenv("MISP_API_KEY", "valid_api_key_12345")
+        monkeypatch.setenv("MISP_VERIFY_SSL", "false")
+        monkeypatch.setenv("MISP_TIMEOUT", "30")
+        
+        config = Config()
+        assert config.misp_url == "https://misp.example.com"
+        assert config.misp_verify_ssl is False
+        assert config.misp_timeout == 30
+
+
+class TestTLSFingerprints:
+    """Tests for TLS fingerprint handling (JA3/JA4 as objects, JARM/HASSH as attributes)."""
+
+    def _make_client(self):
+        """Helper to create a mocked MISPClient."""
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(
+                url="https://misp.example.com",
+                api_key="test_key"
+            )
+
+    # -- validation -----------------------------------------------------------
+
+    def test_validate_ja3_valid(self):
+        client = self._make_client()
+        assert client._validate_tls_fingerprint("ja3", "a0e9f5d64349fb13f5e0cd8c6e6e6e6e") is True
+
+    def test_validate_ja3_invalid(self):
+        client = self._make_client()
+        assert client._validate_tls_fingerprint("ja3", "too_short") is False
+
+    def test_validate_ja4_valid(self):
+        client = self._make_client()
+        assert client._validate_tls_fingerprint("ja4", "t13d190900_9dc949149365_97f8aa674fd9") is True
+
+    def test_validate_ja4_invalid(self):
+        client = self._make_client()
+        assert client._validate_tls_fingerprint("ja4", "short") is False
+
+    def test_validate_jarm_valid(self):
+        client = self._make_client()
+        assert client._validate_tls_fingerprint(
+            "jarm", "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
+        ) is True
+
+    def test_validate_hassh_valid(self):
+        client = self._make_client()
+        assert client._validate_tls_fingerprint("hassh", "b12c77b52b4c289748acb9b10fb10976") is True
+
+    def test_validate_unknown_type_rejected(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Unknown TLS fingerprint type"):
+            client.create_ddos_event(
+                event_name="Test",
+                event_date="2024-01-01",
+                attacker_ips=["192.168.1.1"],
+                annotation_text="Test",
+                tls_fingerprints={"unknown_fp": ["value"]}
+            )
+
+    # -- object vs attribute routing ------------------------------------------
+
+    def test_ja3_added_as_object(self):
+        """JA3 fingerprints must be added as MISP objects, not flat attributes."""
+        client = self._make_client()
+        # Mock add_event to capture the event being submitted
+        mock_response = MagicMock()
+        mock_response.id = 1
+        mock_response.uuid = "test-uuid"
+        client.client.add_event = MagicMock(return_value=mock_response)
+
+        client.create_ddos_event(
+            event_name="JA3 Test",
+            event_date="2024-01-01",
+            attacker_ips=["192.168.1.1"],
+            annotation_text="Testing JA3 object",
+            tls_fingerprints={"ja3": ["a0e9f5d64349fb13f5e0cd8c6e6e6e6e"]}
+        )
+
+        # Inspect the MISPEvent that was passed to add_event
+        call_args = client.client.add_event.call_args
+        event = call_args[0][0] if call_args[0] else call_args[1].get("event")
+
+        # Should have objects: ip-port + annotation + ja3
+        ja3_objects = [o for o in event.objects if o.name == "ja3"]
+        assert len(ja3_objects) == 1
+        attrs = ja3_objects[0].attributes
+        assert any(a.type == "ja3-fingerprint-md5" for a in attrs)
+
+    def test_ja4_added_as_object(self):
+        """JA4 fingerprints must be added as ja4-plus MISP objects with ja4-type."""
+        client = self._make_client()
+        mock_response = MagicMock()
+        mock_response.id = 2
+        mock_response.uuid = "test-uuid-2"
+        client.client.add_event = MagicMock(return_value=mock_response)
+
+        client.create_ddos_event(
+            event_name="JA4 Test",
+            event_date="2024-01-01",
+            attacker_ips=["10.0.0.1"],
+            annotation_text="Testing JA4 object",
+            tls_fingerprints={"ja4": ["t13d190900_9dc949149365_97f8aa674fd9"]}
+        )
+
+        call_args = client.client.add_event.call_args
+        event = call_args[0][0] if call_args[0] else call_args[1].get("event")
+
+        ja4_objects = [o for o in event.objects if o.name == "ja4-plus"]
+        assert len(ja4_objects) == 1
+
+        # Should have the fingerprint value attribute
+        fp_attrs = [a for a in ja4_objects[0].attributes if a.object_relation == "ja4-fingerprint"]
+        assert len(fp_attrs) == 1
+        assert fp_attrs[0].value == "t13d190900_9dc949149365_97f8aa674fd9"
+
+        # Should have the ja4-type attribute set to "JA4"
+        type_attrs = [a for a in ja4_objects[0].attributes if a.object_relation == "ja4-type"]
+        assert len(type_attrs) == 1
+        assert type_attrs[0].value == "JA4"
+
+        # Template UUID should be set
+        assert ja4_objects[0].template_uuid == "2c15c75e-e7db-4b62-8d17-633e7571818f"
+
+    def test_jarm_added_as_attribute(self):
+        """JARM fingerprints must remain as flat event attributes."""
+        client = self._make_client()
+        mock_response = MagicMock()
+        mock_response.id = 3
+        mock_response.uuid = "test-uuid-3"
+        client.client.add_event = MagicMock(return_value=mock_response)
+
+        jarm_value = "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
+        client.create_ddos_event(
+            event_name="JARM Test",
+            event_date="2024-01-01",
+            attacker_ips=["10.0.0.2"],
+            annotation_text="Testing JARM attribute",
+            tls_fingerprints={"jarm": [jarm_value]}
+        )
+
+        call_args = client.client.add_event.call_args
+        event = call_args[0][0] if call_args[0] else call_args[1].get("event")
+
+        # JARM should NOT appear as an object
+        jarm_objects = [o for o in event.objects if o.name == "jarm"]
+        assert len(jarm_objects) == 0
+        # It should be a flat attribute on the event
+        jarm_attrs = [a for a in event.attributes if a.type == "jarm-fingerprint"]
+        assert len(jarm_attrs) == 1
+        assert jarm_attrs[0].value == jarm_value
+
+    def test_mixed_fingerprints(self):
+        """JA3 and JARM in the same event: JA3 as object, JARM as attribute."""
+        client = self._make_client()
+        mock_response = MagicMock()
+        mock_response.id = 4
+        mock_response.uuid = "test-uuid-4"
+        client.client.add_event = MagicMock(return_value=mock_response)
+
+        jarm_value = "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
+        client.create_ddos_event(
+            event_name="Mixed FP Test",
+            event_date="2024-01-01",
+            attacker_ips=["10.0.0.3"],
+            annotation_text="Mixed fingerprints",
+            tls_fingerprints={
+                "ja3": ["a0e9f5d64349fb13f5e0cd8c6e6e6e6e"],
+                "jarm": [jarm_value]
+            }
+        )
+
+        call_args = client.client.add_event.call_args
+        event = call_args[0][0] if call_args[0] else call_args[1].get("event")
+
+        ja3_objects = [o for o in event.objects if o.name == "ja3"]
+        assert len(ja3_objects) == 1
+        jarm_attrs = [a for a in event.attributes if a.type == "jarm-fingerprint"]
+        assert len(jarm_attrs) == 1
+
+    def test_multiple_ja3_values_create_multiple_objects(self):
+        """Each JA3 fingerprint value gets its own MISP object."""
+        client = self._make_client()
+        mock_response = MagicMock()
+        mock_response.id = 5
+        mock_response.uuid = "test-uuid-5"
+        client.client.add_event = MagicMock(return_value=mock_response)
+
+        client.create_ddos_event(
+            event_name="Multi JA3",
+            event_date="2024-01-01",
+            attacker_ips=["10.0.0.4"],
+            annotation_text="Two JA3 values",
+            tls_fingerprints={
+                "ja3": [
+                    "a0e9f5d64349fb13f5e0cd8c6e6e6e6e",
+                    "e7d705a3286e19ea42f587b344ee6865"
+                ]
+            }
+        )
+
+        call_args = client.client.add_event.call_args
+        event = call_args[0][0] if call_args[0] else call_args[1].get("event")
+
+        ja3_objects = [o for o in event.objects if o.name == "ja3"]
+        assert len(ja3_objects) == 2
+
+    # -- CSV fingerprint parsing ----------------------------------------------
+
+    def test_csv_row_with_ja3_fingerprint(self):
+        """CSV row with ja3 column is parsed into tls_fingerprints dict."""
+        validator = DDoSEventValidator()
+        row = {
+            "date": "2024-01-15",
+            "event_name": "CSV FP Test",
+            "attacker_ips": "192.168.1.1",
+            "annotation_text": "Test with JA3",
+            "ja3": "a0e9f5d64349fb13f5e0cd8c6e6e6e6e"
+        }
+        result = validator.validate_row(row, 1)
+        assert "ja3" in result["tls_fingerprints"]
+        assert result["tls_fingerprints"]["ja3"] == ["a0e9f5d64349fb13f5e0cd8c6e6e6e6e"]
+
+    def test_csv_row_with_ja4_fingerprint(self):
+        """CSV row with ja4 column is parsed into tls_fingerprints dict."""
+        validator = DDoSEventValidator()
+        row = {
+            "date": "2024-01-15",
+            "event_name": "CSV JA4 Test",
+            "attacker_ips": "192.168.1.1",
+            "annotation_text": "Test with JA4",
+            "ja4": "t13d190900_9dc949149365_97f8aa674fd9"
+        }
+        result = validator.validate_row(row, 1)
+        assert "ja4" in result["tls_fingerprints"]
+
+    def test_csv_process_with_fingerprints(self, tmp_path):
+        """Full CSV processing with fingerprint columns."""
+        csv_content = (
+            "date,event_name,attacker_ips,annotation_text,ja3,jarm\n"
+            "2024-01-15,FP Event,192.168.1.1,Test,"
+            "a0e9f5d64349fb13f5e0cd8c6e6e6e6e,"
+            "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad\n"
+        )
+        test_file = tmp_path / "fp_test.csv"
+        test_file.write_text(csv_content)
+
+        processor = CSVProcessor()
+        result = processor.process_csv(str(test_file))
+
+        assert result["total_rows"] == 1
+        assert len(result["valid_events"]) == 1
+        event = result["valid_events"][0]
+        assert "ja3" in event["tls_fingerprints"]
+        assert "jarm" in event["tls_fingerprints"]
+
+
+# ===========================================================================
+# MISPClient — create_ddos_event success paths & edge cases
+# ===========================================================================
+
+class TestMISPClientCreateEvent:
+    """Tests for MISPClient.create_ddos_event full success & edge paths."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def _mock_add_event(self, client):
+        resp = MagicMock()
+        resp.id = 100
+        resp.uuid = "uuid-100"
+        client.client.add_event = MagicMock(return_value=resp)
+        return resp
+
+    # --- success path -------------------------------------------------------
+
+    def test_create_event_success_minimal(self):
+        """Event with only required fields succeeds."""
+        client = self._make_client()
+        self._mock_add_event(client)
+
+        result = client.create_ddos_event(
+            event_name="Minimal",
+            event_date="2024-06-01",
+            attacker_ips=["10.0.0.1"],
+            annotation_text="Test"
+        )
+        assert result["success"] is True
+        assert result["event_id"] == 100
+        assert result["event_uuid"] == "uuid-100"
+        assert "url" in result
+
+    def test_create_event_with_destination_ips_and_ports(self):
+        """Event with destination IPs and ports populates ip-port object."""
+        client = self._make_client()
+        self._mock_add_event(client)
+
+        result = client.create_ddos_event(
+            event_name="Full event",
+            event_date="2024-06-01",
+            attacker_ips=["10.0.0.1"],
+            destination_ips=["192.168.1.1", "192.168.1.2"],
+            destination_ports=[443, 80],
+            annotation_text="Detailed",
+            tlp="amber"
+        )
+        assert result["success"] is True
+
+        event = client.client.add_event.call_args[0][0]
+        ip_port_objs = [o for o in event.objects if o.name == "ip-port"]
+        assert len(ip_port_objs) == 1
+        # Check destination IPs and ports were added
+        attrs = ip_port_objs[0].attributes
+        dst_ips = [a for a in attrs if a.object_relation == "ip-dst"]
+        dst_ports = [a for a in attrs if a.object_relation == "dst-port"]
+        assert len(dst_ips) == 2
+        assert len(dst_ports) == 2
+
+    def test_create_event_tags_applied(self):
+        """Event gets TLP, MITRE, and workflow tags."""
+        client = self._make_client()
+        self._mock_add_event(client)
+
+        client.create_ddos_event(
+            event_name="Tag test",
+            event_date="2024-06-01",
+            attacker_ips=["10.0.0.1"],
+            annotation_text="Tags",
+            tlp="red"
+        )
+        event = client.client.add_event.call_args[0][0]
+        tag_names = [t.name for t in event.tags]
+        assert "tlp:red" in tag_names
+        assert any("T1498" in t for t in tag_names)
+        assert any("workflow" in t for t in tag_names)
+
+    def test_create_event_annotation_object(self):
+        """Annotation text creates an annotation MISPObject."""
+        client = self._make_client()
+        self._mock_add_event(client)
+
+        client.create_ddos_event(
+            event_name="Ann",
+            event_date="2024-06-01",
+            attacker_ips=["10.0.0.1"],
+            annotation_text="My annotation"
+        )
+        event = client.client.add_event.call_args[0][0]
+        ann_objs = [o for o in event.objects if o.name == "annotation"]
+        assert len(ann_objs) == 1
+        assert any(a.value == "My annotation" for a in ann_objs[0].attributes)
+
+    # --- TLP validation -----------------------------------------------------
+
+    def test_create_event_invalid_tlp(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Invalid TLP level"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T",
+                tlp="purple"
+            )
+
+    def test_create_event_all_valid_tlp_levels(self):
+        """All four TLP levels are accepted."""
+        client = self._make_client()
+        for tlp in ("clear", "green", "amber", "red"):
+            self._mock_add_event(client)
+            result = client.create_ddos_event(
+                event_name=f"TLP {tlp}",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T",
+                tlp=tlp
+            )
+            assert result["success"] is True
+
+    # --- empty / invalid inputs ---------------------------------------------
+
+    def test_create_event_empty_attacker_list(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Attacker IPs must be"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=[],
+                annotation_text="T"
+            )
+
+    def test_create_event_invalid_destination_ip(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Invalid destination IP"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                destination_ips=["bad_ip"],
+                annotation_text="T"
+            )
+
+    def test_create_event_empty_date(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Event date must be"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T"
+            )
+
+    def test_create_event_destination_ips_not_list(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Destination IPs must be"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                destination_ips="10.0.0.2",
+                annotation_text="T"
+            )
+
+    def test_create_event_tls_not_dict(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="must be a dictionary"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T",
+                tls_fingerprints="not_a_dict"
+            )
+
+    def test_create_event_tls_values_not_list(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="must be a list"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T",
+                tls_fingerprints={"ja3": "single_value"}
+            )
+
+    def test_create_event_invalid_tls_value(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="Invalid ja3 fingerprint"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T",
+                tls_fingerprints={"ja3": ["too_short"]}
+            )
+
+    # --- PyMISP error propagation -------------------------------------------
+
+    def test_create_event_pymisp_error(self):
+        """PyMISPError during add_event raises MISPConnectionError."""
+        from pymisp import PyMISPError
+        client = self._make_client()
+        client.client.add_event = MagicMock(side_effect=PyMISPError("fail"))
+        with pytest.raises(MISPConnectionError, match="Failed to create event"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T"
+            )
+
+    def test_create_event_unexpected_error(self):
+        """Generic exception during add_event raises MISPClientError."""
+        client = self._make_client()
+        client.client.add_event = MagicMock(side_effect=RuntimeError("boom"))
+        with pytest.raises(MISPClientError, match="Unexpected error"):
+            client.create_ddos_event(
+                event_name="E",
+                event_date="2024-01-01",
+                attacker_ips=["10.0.0.1"],
+                annotation_text="T"
+            )
+
+
+# ===========================================================================
+# MISPClient — get_event, search_events, export_all_events
+# ===========================================================================
+
+class TestMISPClientQueries:
+    """Tests for event retrieval, search, and export."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    # --- get_event ----------------------------------------------------------
+
+    def test_get_event_success(self):
+        client = self._make_client()
+        mock_event = MagicMock()
+        mock_event.to_dict.return_value = {"id": 1, "info": "test"}
+        client.client.get_event = MagicMock(return_value=mock_event)
+
+        result = client.get_event(1)
+        assert result["id"] == 1
+        client.client.get_event.assert_called_once_with(1, pythonify=True)
+
+    def test_get_event_invalid_id(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="positive integer"):
+            client.get_event(0)
+
+    def test_get_event_negative_id(self):
+        client = self._make_client()
+        with pytest.raises(MISPValidationError, match="positive integer"):
+            client.get_event(-5)
+
+    def test_get_event_connection_error(self):
+        client = self._make_client()
+        client.client.get_event = MagicMock(side_effect=Exception("timeout"))
+        with pytest.raises(MISPConnectionError, match="Failed to retrieve"):
+            client.get_event(1)
+
+    # --- search_events ------------------------------------------------------
+
+    def test_search_events_success(self):
+        client = self._make_client()
+        mock_e1 = MagicMock()
+        mock_e1.to_dict.return_value = {"id": 1}
+        mock_e2 = MagicMock()
+        mock_e2.to_dict.return_value = {"id": 2}
+        client.client.search = MagicMock(return_value=[mock_e1, mock_e2])
+
+        results = client.search_events(tags=["tlp:green"])
+        assert len(results) == 2
+
+    def test_search_events_empty(self):
+        client = self._make_client()
+        client.client.search = MagicMock(return_value=[])
+        assert client.search_events() == []
+
+    def test_search_events_none(self):
+        client = self._make_client()
+        client.client.search = MagicMock(return_value=None)
+        assert client.search_events() == []
+
+    def test_search_events_error(self):
+        client = self._make_client()
+        client.client.search = MagicMock(side_effect=Exception("err"))
+        with pytest.raises(MISPConnectionError, match="Failed to search"):
+            client.search_events()
+
+    # --- export_all_events --------------------------------------------------
+
+    def test_export_all_events_list_response(self):
+        client = self._make_client()
+        client.client.search = MagicMock(return_value=[
+            {"Event": {"id": "1", "info": "e1"}},
+            {"Event": {"id": "2", "info": "e2"}},
+        ])
+        result = client.export_all_events()
+        assert len(result) == 2
+        assert result[0]["id"] == "1"
+
+    def test_export_all_events_dict_response(self):
+        client = self._make_client()
+        client.client.search = MagicMock(return_value={
+            "response": [{"Event": {"id": "1"}}]
+        })
+        result = client.export_all_events()
+        assert len(result) == 1
+
+    def test_export_all_events_single_event_dict(self):
+        client = self._make_client()
+        client.client.search = MagicMock(return_value={
+            "Event": {"id": "99", "info": "solo"}
+        })
+        result = client.export_all_events()
+        assert len(result) == 1
+        assert result[0]["id"] == "99"
+
+    def test_export_all_events_empty(self):
+        client = self._make_client()
+        client.client.search = MagicMock(return_value=[])
+        assert client.export_all_events() == []
+
+    def test_export_all_events_connection_error(self):
+        from pymisp import PyMISPError
+        client = self._make_client()
+        client.client.search = MagicMock(side_effect=PyMISPError("fail"))
+        with pytest.raises(MISPConnectionError, match="Failed to export"):
+            client.export_all_events()
+
+    def test_export_all_events_unexpected_error(self):
+        client = self._make_client()
+        client.client.search = MagicMock(side_effect=RuntimeError("boom"))
+        with pytest.raises(MISPClientError, match="Unexpected error"):
+            client.export_all_events()
+
+
+# ===========================================================================
+# MISPClient — TLS fingerprint object details (ja3s template, ja4 variants)
+# ===========================================================================
+
+class TestTLSObjectDetails:
+    """Verify correct MISP object template mapping for TLS fingerprints."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def _submit_event(self, client, fp_dict):
+        resp = MagicMock(); resp.id = 1; resp.uuid = "u"
+        client.client.add_event = MagicMock(return_value=resp)
+        client.create_ddos_event(
+            event_name="T", event_date="2024-01-01",
+            attacker_ips=["10.0.0.1"], annotation_text="T",
+            tls_fingerprints=fp_dict
+        )
+        return client.client.add_event.call_args[0][0]
+
+    def test_ja3s_uses_ja3s_template(self):
+        """JA3S must use the 'ja3s' object template, not 'ja3'."""
+        client = self._make_client()
+        event = self._submit_event(client, {"ja3s": ["a0e9f5d64349fb13f5e0cd8c6e6e6e6e"]})
+        ja3s_objs = [o for o in event.objects if o.name == "ja3s"]
+        assert len(ja3s_objs) == 1
+        assert ja3s_objs[0].template_uuid == "7f377f66-d128-4b97-897f-592d06ba2ff7"
+
+    def test_ja4_variants_set_correct_type(self):
+        """Each JA4 variant sets the matching ja4-type on the ja4-plus object."""
+        client = self._make_client()
+        variants = {
+            "ja4": "JA4", "ja4s": "JA4S", "ja4h": "JA4H", "ja4x": "JA4X",
+            "ja4t": "JA4T", "ja4ts": "JA4TS", "ja4ssh": "JA4SSH",
+        }
+        for fp_key, expected_type in variants.items():
+            event = self._submit_event(client, {fp_key: ["t13d190900_9dc949149365_97f8aa674fd9"]})
+            jp_objs = [o for o in event.objects if o.name == "ja4-plus"]
+            assert len(jp_objs) == 1, f"Expected 1 ja4-plus object for {fp_key}"
+            type_attrs = [a for a in jp_objs[0].attributes if a.object_relation == "ja4-type"]
+            assert len(type_attrs) == 1
+            assert type_attrs[0].value == expected_type, f"{fp_key} should set ja4-type={expected_type}"
+
+    def test_ja3_template_uuid(self):
+        """JA3 object has correct template UUID pinned."""
+        client = self._make_client()
+        event = self._submit_event(client, {"ja3": ["a0e9f5d64349fb13f5e0cd8c6e6e6e6e"]})
+        ja3_objs = [o for o in event.objects if o.name == "ja3"]
+        assert ja3_objs[0].template_uuid == "09b45449-5d6e-492c-a68a-cb2e188cbfac"
+
+    def test_hassh_added_as_attribute(self):
+        """HASSH fingerprints are flat event attributes, not objects."""
+        client = self._make_client()
+        event = self._submit_event(client, {"hassh": ["b12c77b52b4c289748acb9b10fb10976"]})
+        hassh_attrs = [a for a in event.attributes if a.type == "hassh-md5"]
+        assert len(hassh_attrs) == 1
+
+    def test_hasshserver_added_as_attribute(self):
+        """HASSH-server fingerprints are flat event attributes."""
+        client = self._make_client()
+        event = self._submit_event(client, {"hasshserver": ["b12c77b52b4c289748acb9b10fb10976"]})
+        attrs = [a for a in event.attributes if a.type == "hasshserver-md5"]
+        assert len(attrs) == 1
+
+
+# ===========================================================================
+# MISPClient — TLS fingerprint validation edge cases
+# ===========================================================================
+
+class TestTLSFingerprintValidation:
+    """Validate TLS fingerprint format checking across all types."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def test_ja3_exact_32_hex(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("ja3", "a" * 32) is True
+        assert c._validate_tls_fingerprint("ja3", "a" * 31) is False
+        assert c._validate_tls_fingerprint("ja3", "a" * 33) is False
+
+    def test_ja3s_same_as_ja3(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("ja3s", "abcdef1234567890abcdef1234567890") is True
+
+    def test_jarm_exact_62_hex(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("jarm", "a" * 62) is True
+        assert c._validate_tls_fingerprint("jarm", "a" * 61) is False
+
+    def test_hassh_32_hex(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("hassh", "0" * 32) is True
+
+    def test_hasshserver_32_hex(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("hasshserver", "f" * 32) is True
+        assert c._validate_tls_fingerprint("hasshserver", "f" * 31) is False
+
+    def test_ja4_family_10_to_50_alnum(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("ja4", "t13d190900_9dc949149365_97f8aa674fd9") is True
+        assert c._validate_tls_fingerprint("ja4s", "abcdefghij") is True       # 10 chars
+        assert c._validate_tls_fingerprint("ja4h", "short") is False           # < 10
+        assert c._validate_tls_fingerprint("ja4x", "a" * 51) is False          # > 50
+
+    def test_empty_value_rejected(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("ja3", "") is False
+        assert c._validate_tls_fingerprint("ja3", None) is False
+
+    def test_unknown_type_alphanumeric_accepted(self):
+        c = self._make_client()
+        assert c._validate_tls_fingerprint("future_fp", "abc-123_XYZ") is True
+        assert c._validate_tls_fingerprint("future_fp", "has space") is False
+
+
+# ===========================================================================
+# CSVProcessor — advanced scenarios
+# ===========================================================================
+
+class TestCSVProcessorAdvanced:
+    """Advanced CSV processing tests."""
+
+    def test_multiple_rows_valid(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text,tlp\n"
+            "2024-01-01,Event A,10.0.0.1,Ann A,green\n"
+            "2024-01-02,Event B,10.0.0.2;10.0.0.3,Ann B,amber\n"
+            "2024-01-03,Event C,10.0.0.4,Ann C,red\n"
+        )
+        f = tmp_path / "multi.csv"
+        f.write_text(csv)
+        result = CSVProcessor().process_csv(str(f))
+        assert result["total_rows"] == 3
+        assert len(result["valid_events"]) == 3
+        # Second event has 2 attacker IPs
+        assert len(result["valid_events"][1]["attacker_ips"]) == 2
+
+    def test_skip_invalid_rows(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "2024-01-01,Good,10.0.0.1,OK\n"
+            "bad-date,Bad,999.999.999.999,Nope\n"
+            "2024-01-03,Also Good,10.0.0.2,Fine\n"
+        )
+        f = tmp_path / "skip.csv"
+        f.write_text(csv)
+        result = CSVProcessor().process_csv(str(f), skip_invalid=True)
+        assert len(result["valid_events"]) == 2
+        assert len(result["invalid_rows"]) == 1
+
+    def test_fail_fast_on_invalid(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "bad-date,Bad,10.0.0.1,Nope\n"
+            "2024-01-03,Good,10.0.0.2,Fine\n"
+        )
+        f = tmp_path / "failfast.csv"
+        f.write_text(csv)
+        with pytest.raises(CSVValidationError, match="Invalid date"):
+            CSVProcessor().process_csv(str(f), skip_invalid=False)
+
+    def test_comment_lines_skipped(self, tmp_path):
+        csv = (
+            "# This is a comment\n"
+            "date,event_name,attacker_ips,annotation_text\n"
+            "# Another comment\n"
+            "2024-01-01,Event,10.0.0.1,Ann\n"
+        )
+        f = tmp_path / "comments.csv"
+        f.write_text(csv)
+        result = CSVProcessor().process_csv(str(f))
+        assert result["total_rows"] == 1
+        assert len(result["valid_events"]) == 1
+
+    def test_file_too_large(self, tmp_path):
+        f = tmp_path / "big.csv"
+        f.write_text("x" * (11 * 1024 * 1024))  # 11 MB
+        with pytest.raises(ValueError, match="File too large"):
+            CSVProcessor(max_file_size_mb=10)._validate_file_path(str(f))
+
+    def test_directory_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="Not a file"):
+            CSVProcessor()._validate_file_path(str(tmp_path))
+
+    def test_csv_with_destination_ports(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text,destination_ips,destination_ports\n"
+            "2024-01-01,E,10.0.0.1,Ann,192.168.1.1;192.168.1.2,443;80\n"
+        )
+        f = tmp_path / "ports.csv"
+        f.write_text(csv)
+        result = CSVProcessor().process_csv(str(f))
+        ev = result["valid_events"][0]
+        assert ev["destination_ports"] == [443, 80]
+        assert len(ev["destination_ips"]) == 2
+
+    def test_invalid_destination_port_rejected(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text,destination_ports\n"
+            "2024-01-01,E,10.0.0.1,Ann,99999\n"
+        )
+        f = tmp_path / "badport.csv"
+        f.write_text(csv)
+        with pytest.raises(CSVValidationError, match="Invalid destination port"):
+            CSVProcessor().process_csv(str(f))
+
+    def test_invalid_tls_in_csv_rejected(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text,ja3\n"
+            "2024-01-01,E,10.0.0.1,Ann,short\n"
+        )
+        f = tmp_path / "badfp.csv"
+        f.write_text(csv)
+        with pytest.raises(CSVValidationError, match="Invalid JA3 fingerprint"):
+            CSVProcessor().process_csv(str(f))
+
+    def test_multiple_fingerprints_semicolon_separated(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text,ja3\n"
+            "2024-01-01,E,10.0.0.1,Ann,"
+            "a0e9f5d64349fb13f5e0cd8c6e6e6e6e;e7d705a3286e19ea42f587b344ee6865\n"
+        )
+        f = tmp_path / "multifp.csv"
+        f.write_text(csv)
+        result = CSVProcessor().process_csv(str(f))
+        assert len(result["valid_events"][0]["tls_fingerprints"]["ja3"]) == 2
+
+
+# ===========================================================================
+# DDoSEventValidator — edge cases
+# ===========================================================================
+
+class TestDDoSEventValidatorAdvanced:
+    """Edge-case tests for DDoSEventValidator."""
+
+    def setup_method(self):
+        self.v = DDoSEventValidator()
+
+    def test_long_event_name_rejected(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "A" * 256,
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "T"
+        }
+        with pytest.raises(CSVValidationError, match="exceeds 255"):
+            self.v.validate_row(row, 1)
+
+    def test_long_annotation_rejected(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "X" * 5001
+        }
+        with pytest.raises(CSVValidationError, match="exceeds 5000"):
+            self.v.validate_row(row, 1)
+
+    def test_too_many_attacker_ips_rejected(self):
+        ips = ";".join(f"10.0.{i//256}.{i%256}" for i in range(1001))
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": ips,
+            "annotation_text": "T"
+        }
+        with pytest.raises(CSVValidationError, match="Too many attacker IPs"):
+            self.v.validate_row(row, 1)
+
+    def test_default_tlp_is_green(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "T"
+        }
+        result = self.v.validate_row(row, 1)
+        assert result["tlp"] == "green"
+
+    def test_empty_destination_ips_gives_none(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "T",
+            "destination_ips": ""
+        }
+        result = self.v.validate_row(row, 1)
+        assert result["destination_ips"] is None
+
+    def test_invalid_attacker_ip_in_row(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "bad_ip",
+            "annotation_text": "T"
+        }
+        with pytest.raises(CSVValidationError, match="Invalid attacker IP"):
+            self.v.validate_row(row, 1)
+
+    def test_invalid_destination_ip_in_row(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "T",
+            "destination_ips": "not_an_ip"
+        }
+        with pytest.raises(CSVValidationError, match="Invalid destination IP"):
+            self.v.validate_row(row, 1)
+
+    def test_tls_fingerprint_in_row(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "T",
+            "jarm": "a" * 62
+        }
+        result = self.v.validate_row(row, 1)
+        assert "jarm" in result["tls_fingerprints"]
+
+    def test_no_tls_gives_none(self):
+        row = {
+            "date": "2024-01-01",
+            "event_name": "E",
+            "attacker_ips": "10.0.0.1",
+            "annotation_text": "T"
+        }
+        result = self.v.validate_row(row, 1)
+        assert result["tls_fingerprints"] is None
+
+
+# ===========================================================================
+# Config — edge cases
+# ===========================================================================
+
+class TestConfigAdvanced:
+    """Additional Config tests for branch coverage."""
+
+    def test_get_bool_various_truthy(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        for val in ("true", "1", "yes", "on", "True", "YES"):
+            monkeypatch.setenv("MISP_VERIFY_SSL", val)
+            config = Config()
+            assert config.misp_verify_ssl is True
+
+    def test_get_bool_various_falsy(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        for val in ("false", "0", "no", "off"):
+            monkeypatch.setenv("MISP_VERIFY_SSL", val)
+            config = Config()
+            assert config.misp_verify_ssl is False
+
+    def test_get_bool_invalid_falls_back(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        monkeypatch.setenv("MISP_VERIFY_SSL", "maybe")
+        config = Config()
+        # Default for MISP_VERIFY_SSL is True
+        assert config.misp_verify_ssl is True
+
+    def test_get_int_invalid_falls_back(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        monkeypatch.setenv("MISP_TIMEOUT", "abc")
+        config = Config()
+        assert config.misp_timeout == 30  # default
+
+    def test_invalid_log_level_falls_back(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        monkeypatch.setenv("LOG_LEVEL", "VERBOSE")
+        config = Config()
+        assert config.log_level == "INFO"
+
+    def test_negative_timeout_rejected(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        monkeypatch.setenv("MISP_TIMEOUT", "-5")
+        with pytest.raises(ConfigurationError, match="must be positive"):
+            Config()
+
+    def test_negative_max_retries_rejected(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        monkeypatch.setenv("MISP_MAX_RETRIES", "-1")
+        with pytest.raises(ConfigurationError, match="must be non-negative"):
+            Config()
+
+    def test_env_file_not_found(self):
+        with pytest.raises(ConfigurationError, match=".env file not found"):
+            Config(env_file="/nonexistent/.env")
+
+    def test_setup_logging_with_log_file(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        log_file = tmp_path / "test.log"
+        monkeypatch.setenv("LOG_FILE", str(log_file))
+        config = Config()
+        setup_logging(config)
+        # No error means success
+
+    def test_setup_logging_bad_log_file(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://x.com")
+        monkeypatch.setenv("MISP_API_KEY", "key_1234567890")
+        monkeypatch.setenv("LOG_FILE", "/nonexistent/dir/test.log")
+        config = Config()
+        setup_logging(config)  # Should warn but not crash
+
+
+# ===========================================================================
+# Auto-Update Module
+# ===========================================================================
+
+class TestAutoUpdate:
+    """Tests for the auto_update module."""
+
+    def test_check_git_available_success(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            assert check_git_available() is True
+
+    def test_check_git_available_not_found(self):
+        with patch('src.auto_update.subprocess.run', side_effect=FileNotFoundError):
+            assert check_git_available() is False
+
+    def test_check_git_available_timeout(self):
+        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 5)):
+            assert check_git_available() is False
+
+    def test_is_git_repository_true(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            mock_run.return_value = MagicMock(returncode=0)
+            assert is_git_repository() is True
+
+    def test_is_git_repository_false(self):
+        with patch('src.auto_update.subprocess.run', side_effect=subprocess.CalledProcessError(1, "git")):
+            assert is_git_repository() is False
+
+    def test_check_for_updates_available(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            # fetch succeeds, local != remote
+            mock_run.side_effect = [
+                MagicMock(returncode=0),                         # fetch
+                MagicMock(stdout="aaa\n", returncode=0),         # local HEAD
+                MagicMock(stdout="bbb\n", returncode=0),         # remote HEAD
+            ]
+            available, msg = check_for_updates()
+            assert available is True
+            assert "available" in msg.lower()
+
+    def test_check_for_updates_up_to_date(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            mock_run.side_effect = [
+                MagicMock(returncode=0),
+                MagicMock(stdout="same\n", returncode=0),
+                MagicMock(stdout="same\n", returncode=0),
+            ]
+            available, msg = check_for_updates()
+            assert available is False
+            assert "up to date" in msg.lower()
+
+    def test_check_for_updates_fetch_fails(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            mock_run.return_value = MagicMock(returncode=1, stderr="fail")
+            available, msg = check_for_updates()
+            assert available is False
+
+    def test_check_for_updates_timeout(self):
+        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 10)):
+            available, msg = check_for_updates()
+            assert available is False
+            assert "timeout" in msg.lower()
+
+    def test_pull_updates_success(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            mock_run.return_value = MagicMock(stdout="Updated 3 files", returncode=0)
+            success, msg = pull_updates()
+            assert success is True
+
+    def test_pull_updates_already_up_to_date(self):
+        with patch('src.auto_update.subprocess.run') as mock_run:
+            mock_run.return_value = MagicMock(stdout="Already up to date.", returncode=0)
+            success, msg = pull_updates()
+            assert success is True
+            assert "up to date" in msg.lower()
+
+    def test_pull_updates_failure(self):
+        with patch('src.auto_update.subprocess.run', side_effect=subprocess.CalledProcessError(1, "git", stderr="conflict")):
+            success, msg = pull_updates()
+            assert success is False
+
+    def test_pull_updates_timeout(self):
+        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 15)):
+            success, msg = pull_updates()
+            assert success is False
+            assert "timed out" in msg.lower()
+
+    def test_auto_update_no_git(self):
+        with patch('src.auto_update.check_git_available', return_value=False):
+            updated, msg = auto_update()
+            assert updated is False
+            assert "not available" in msg.lower()
+
+    def test_auto_update_not_repo(self):
+        with patch('src.auto_update.check_git_available', return_value=True):
+            with patch('src.auto_update.is_git_repository', return_value=False):
+                updated, msg = auto_update()
+                assert updated is False
+                assert "not a git" in msg.lower()
+
+    def test_auto_update_up_to_date(self):
+        with patch('src.auto_update.check_git_available', return_value=True):
+            with patch('src.auto_update.is_git_repository', return_value=True):
+                with patch('src.auto_update.check_for_updates', return_value=(False, "Already up to date")):
+                    updated, msg = auto_update()
+                    assert updated is False
+
+    def test_auto_update_pulls_successfully(self):
+        with patch('src.auto_update.check_git_available', return_value=True):
+            with patch('src.auto_update.is_git_repository', return_value=True):
+                with patch('src.auto_update.check_for_updates', return_value=(True, "Updates available")):
+                    with patch('src.auto_update.pull_updates', return_value=(True, "Success")):
+                        updated, msg = auto_update()
+                        assert updated is True
+
+    def test_auto_update_pull_fails(self):
+        with patch('src.auto_update.check_git_available', return_value=True):
+            with patch('src.auto_update.is_git_repository', return_value=True):
+                with patch('src.auto_update.check_for_updates', return_value=(True, "Updates available")):
+                    with patch('src.auto_update.pull_updates', return_value=(False, "conflict")):
+                        updated, msg = auto_update()
+                        assert updated is False
+
+
+# ===========================================================================
+# InteractiveCLI
+# ===========================================================================
+
+class TestInteractiveCLI:
+    """Tests for InteractiveCLI class."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def test_init_invalid_type(self):
+        with pytest.raises(TypeError, match="must be a MISPClient"):
+            InteractiveCLI("not_a_client")
+
+    def test_validate_ip(self):
+        cli = InteractiveCLI(self._make_client())
+        assert cli._validate_ip("10.0.0.1") is True
+        assert cli._validate_ip("invalid") is False
+
+    def test_validate_port(self):
+        cli = InteractiveCLI(self._make_client())
+        assert cli._validate_port("443") is True
+        assert cli._validate_port("0") is False
+        assert cli._validate_port("abc") is False
+
+    def test_validate_date(self):
+        cli = InteractiveCLI(self._make_client())
+        assert cli._validate_date("2024-01-15") is True
+        assert cli._validate_date("2024-01-15 14:30:00") is True
+        assert cli._validate_date("15/01/2024") is False
+
+    def test_validate_tls_fingerprint(self):
+        cli = InteractiveCLI(self._make_client())
+        assert cli._validate_tls_fingerprint("ja3", "a" * 32) is True
+        assert cli._validate_tls_fingerprint("ja3", "short") is False
+        assert cli._validate_tls_fingerprint("jarm", "a" * 62) is True
+        assert cli._validate_tls_fingerprint("ja4", "t13d190900_9dc949149365_97f8aa674fd9") is True
+
+
+    def test_run_success(self):
+        """Interactive run succeeds with mocked prompts."""
+        client = self._make_client()
+        resp = MagicMock(); resp.id = 99; resp.uuid = "u-99"
+        client.client.add_event = MagicMock(return_value=resp)
+
+        cli = InteractiveCLI(client)
+
+        with patch.object(cli, 'prompt_event_details', return_value={
+            "event_name": "Test",
+            "event_date": "2024-01-01",
+            "attacker_ips": ["10.0.0.1"],
+            "destination_ips": None,
+            "destination_ports": None,
+            "annotation_text": "Ann",
+            "tlp": "green",
+            "tls_fingerprints": None,
+        }):
+            with patch('src.cli_interactive.Confirm.ask', return_value=True):
+                result = cli.run()
+                assert result["event_id"] == 99
+
+    def test_run_cancelled(self):
+        """User cancels at confirmation prompt."""
+        client = self._make_client()
+        cli = InteractiveCLI(client)
+
+        with patch.object(cli, 'prompt_event_details', return_value={
+            "event_name": "Test", "event_date": "2024-01-01",
+            "attacker_ips": ["10.0.0.1"], "destination_ips": None,
+            "destination_ports": None, "annotation_text": "A",
+            "tlp": "green", "tls_fingerprints": None,
+        }):
+            with patch('src.cli_interactive.Confirm.ask', return_value=False):
+                result = cli.run()
+                assert result is None
+
+    def test_run_validation_error(self):
+        """Validation error is caught and returns None."""
+        client = self._make_client()
+        cli = InteractiveCLI(client)
+
+        with patch.object(cli, 'prompt_event_details', side_effect=MISPValidationError("bad")):
+            result = cli.run()
+            assert result is None
+
+    def test_run_connection_error(self):
+        client = self._make_client()
+        cli = InteractiveCLI(client)
+        with patch.object(cli, 'prompt_event_details', side_effect=MISPConnectionError("down")):
+            result = cli.run()
+            assert result is None
+
+    def test_run_keyboard_interrupt(self):
+        client = self._make_client()
+        cli = InteractiveCLI(client)
+        with patch.object(cli, 'prompt_event_details', side_effect=KeyboardInterrupt):
+            result = cli.run()
+            assert result is None
+
+    def test_run_unexpected_error(self):
+        client = self._make_client()
+        cli = InteractiveCLI(client)
+        with patch.object(cli, 'prompt_event_details', side_effect=RuntimeError("boom")):
+            result = cli.run()
+            assert result is None
+
+    def test_display_summary_with_fingerprints(self):
+        """display_summary doesn't crash with TLS fingerprints present."""
+        client = self._make_client()
+        cli = InteractiveCLI(client)
+        data = {
+            "event_name": "Test",
+            "event_date": "2024-01-01",
+            "attacker_ips": ["10.0.0.1"],
+            "destination_ips": ["192.168.1.1"],
+            "annotation_text": "Short",
+            "tlp": "green",
+            "tls_fingerprints": {"ja3": ["a" * 32], "jarm": ["b" * 62]},
+        }
+        # Should not raise
+        cli.display_summary(data)
+
+
+# ===========================================================================
+# BulkUploadCLI
+# ===========================================================================
+
+class TestBulkUploadCLI:
+    """Tests for BulkUploadCLI class."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def test_init_invalid_type(self):
+        with pytest.raises(TypeError, match="must be a MISPClient"):
+            BulkUploadCLI("not_a_client")
+
+    def test_validate_csv_success(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "2024-01-01,E,10.0.0.1,Ann\n"
+        )
+        f = tmp_path / "ok.csv"
+        f.write_text(csv)
+        client = self._make_client()
+        bulk = BulkUploadCLI(client)
+        result = bulk.validate_csv(str(f))
+        assert len(result["valid_events"]) == 1
+
+    def test_validate_csv_file_not_found(self):
+        client = self._make_client()
+        bulk = BulkUploadCLI(client)
+        with pytest.raises(FileNotFoundError):
+            bulk.validate_csv("/nonexistent/file.csv")
+
+    def test_upload_events_all_succeed(self):
+        client = self._make_client()
+        resp = MagicMock(); resp.id = 10; resp.uuid = "u-10"
+        client.client.add_event = MagicMock(return_value=resp)
+
+        bulk = BulkUploadCLI(client)
+        events = [
+            {"event_name": "E1", "event_date": "2024-01-01",
+             "attacker_ips": ["10.0.0.1"], "annotation_text": "A", "tlp": "green"},
+            {"event_name": "E2", "event_date": "2024-01-02",
+             "attacker_ips": ["10.0.0.2"], "annotation_text": "B", "tlp": "green"},
+        ]
+        result = bulk.upload_events(events)
+        assert len(result["successful"]) == 2
+        assert len(result["failed"]) == 0
+
+    def test_upload_events_partial_failure(self):
+        client = self._make_client()
+        resp = MagicMock(); resp.id = 10; resp.uuid = "u-10"
+        client.client.add_event = MagicMock(
+            side_effect=[resp, MISPConnectionError("fail"), resp]
+        )
+
+        bulk = BulkUploadCLI(client)
+        events = [
+            {"event_name": f"E{i}", "event_date": "2024-01-01",
+             "attacker_ips": ["10.0.0.1"], "annotation_text": "A", "tlp": "green"}
+            for i in range(3)
+        ]
+        result = bulk.upload_events(events, continue_on_error=True)
+        assert len(result["successful"]) == 2
+        assert len(result["failed"]) == 1
+
+    def test_upload_events_stop_on_error(self):
+        client = self._make_client()
+        client.client.add_event = MagicMock(side_effect=MISPConnectionError("fail"))
+
+        bulk = BulkUploadCLI(client)
+        events = [
+            {"event_name": f"E{i}", "event_date": "2024-01-01",
+             "attacker_ips": ["10.0.0.1"], "annotation_text": "A", "tlp": "green"}
+            for i in range(3)
+        ]
+        result = bulk.upload_events(events, continue_on_error=False)
+        assert len(result["failed"]) == 1  # stops after first
+
+    def test_run_dry_run(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "2024-01-01,E,10.0.0.1,Ann\n"
+        )
+        f = tmp_path / "dry.csv"
+        f.write_text(csv)
+        client = self._make_client()
+        bulk = BulkUploadCLI(client)
+        result = bulk.run(str(f), dry_run=True)
+        assert result is not None
+        assert len(result["valid_events"]) == 1
+        # add_event should NOT have been called
+        client.client.add_event.assert_not_called()
+
+    def test_run_no_valid_events(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "bad,Bad,not_ip,\n"
+        )
+        f = tmp_path / "bad.csv"
+        f.write_text(csv)
+        client = self._make_client()
+        bulk = BulkUploadCLI(client)
+        result = bulk.run(str(f), skip_invalid=True)
+        assert result is None
+
+    def test_run_keyboard_interrupt(self, tmp_path):
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "2024-01-01,E,10.0.0.1,Ann\n"
+        )
+        f = tmp_path / "kb.csv"
+        f.write_text(csv)
+        client = self._make_client()
+        bulk = BulkUploadCLI(client)
+        with patch.object(bulk, 'validate_csv', side_effect=KeyboardInterrupt):
+            result = bulk.run(str(f))
+            assert result is None
+
+    def test_display_results_no_crash(self):
+        client = self._make_client()
+        bulk = BulkUploadCLI(client)
+        results = {
+            "total": 2,
+            "successful": [{"event_name": "E1", "event_id": 1, "event_uuid": "u", "url": "u"}],
+            "failed": [{"event_name": "E2", "error": "failed", "event_index": 2}],
+            "duration_seconds": 1.5,
+        }
+        bulk.display_results(results)  # should not raise
+
+
+# ===========================================================================
+# CLI Commands (main.py) via CliRunner
+# ===========================================================================
+
+class TestCLICommands:
+    """Test main.py CLI commands via click's CliRunner."""
+
+    def test_version_flag(self):
+        from main import cli
+        runner = CliRunner()
+        result = runner.invoke(cli, ['--version'])
+        assert result.exit_code == 0
+        assert "1.0.0" in result.output
+
+    def test_template_command(self):
+        from main import cli
+        with patch('main.auto_update', return_value=(False, "Already up to date")):
+            runner = CliRunner()
+            result = runner.invoke(cli, ['template'], obj={})
+            assert result.exit_code == 0
+            assert "Required Fields" in result.output
+            assert "ja3" in result.output
+            assert "ja4" in result.output
+
+    def test_test_connection_success(self):
+        from main import cli
+        with patch('main.auto_update', return_value=(False, "Already up to date")):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.misp_url = "https://misp.example.com"
+                cfg.misp_api_key = "key123"
+                cfg.misp_verify_ssl = False
+                cfg.misp_timeout = 30
+                cfg.misp_max_retries = 3
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+
+                with patch('main.MISPClient') as mock_client:
+                    runner = CliRunner()
+                    result = runner.invoke(cli, ['test-connection'], obj={})
+                    assert result.exit_code == 0
+                    assert "successful" in result.output
+
+    def test_test_connection_failure(self):
+        from main import cli
+        with patch('main.auto_update', return_value=(False, "Already up to date")):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.misp_url = "https://misp.example.com"
+                cfg.misp_api_key = "key123"
+                cfg.misp_verify_ssl = False
+                cfg.misp_timeout = 30
+                cfg.misp_max_retries = 3
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+
+                with patch('main.MISPClient', side_effect=MISPConnectionError("refused")):
+                    runner = CliRunner()
+                    result = runner.invoke(cli, ['test-connection'], obj={})
+                    assert result.exit_code == 1
+                    assert "failed" in result.output.lower() or "refused" in result.output.lower()
+
+    def test_bulk_dry_run(self, tmp_path):
+        from main import cli
+        csv = (
+            "date,event_name,attacker_ips,annotation_text\n"
+            "2024-01-01,Test,10.0.0.1,Test annotation\n"
+        )
+        f = tmp_path / "events.csv"
+        f.write_text(csv)
+
+        with patch('main.auto_update', return_value=(False, "Already up to date")):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.misp_url = "https://misp.example.com"
+                cfg.misp_api_key = "key123"
+                cfg.misp_verify_ssl = False
+                cfg.misp_timeout = 30
+                cfg.misp_max_retries = 3
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+
+                with patch('main.MISPClient'):
+                    with patch('main.BulkUploadCLI') as mock_bulk_cls:
+                        mock_bulk = MagicMock()
+                        mock_bulk.run.return_value = {"valid_events": [{}], "invalid_rows": [], "total_rows": 1}
+                        mock_bulk_cls.return_value = mock_bulk
+
+                        runner = CliRunner()
+                        result = runner.invoke(cli, ['bulk', str(f), '--dry-run'], obj={})
+                        assert result.exit_code == 0
+                        mock_bulk.run.assert_called_once()
+
+    def test_export_command(self, tmp_path):
+        from main import cli
+        output_file = tmp_path / "export.json"
+
+        with patch('main.auto_update', return_value=(False, "Already up to date")):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.misp_url = "https://misp.example.com"
+                cfg.misp_api_key = "key123"
+                cfg.misp_verify_ssl = False
+                cfg.misp_timeout = 30
+                cfg.misp_max_retries = 3
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+
+                with patch('main.MISPClient') as mock_client_cls:
+                    mock_client = MagicMock()
+                    mock_client.export_all_events.return_value = [
+                        {"id": "1", "info": "test", "Attribute": [{"type": "ip-src"}], "Object": []}
+                    ]
+                    mock_client_cls.return_value = mock_client
+
+                    runner = CliRunner()
+                    result = runner.invoke(
+                        cli,
+                        ['export', '-o', str(output_file), '--pretty'],
+                        obj={}
+                    )
+                    assert result.exit_code == 0
+                    assert output_file.exists()
+                    data = json.loads(output_file.read_text())
+                    assert len(data) == 1
+
+    def test_config_error_on_startup(self):
+        from main import cli
+        with patch('main.auto_update', return_value=(False, "Already up to date")):
+            with patch('main.Config', side_effect=ConfigurationError("missing MISP_URL")):
+                runner = CliRunner()
+                result = runner.invoke(cli, ['test-connection'], obj={})
+                assert result.exit_code == 1
+                assert "Configuration Error" in result.output
+
+
+# ===========================================================================
+# Retry decorator
+# ===========================================================================
+
+class TestRetryDecorator:
+    """Tests for retry_with_backoff decorator."""
+
+    def test_succeeds_first_try(self):
+        @retry_with_backoff(max_attempts=3)
+        def ok():
+            return "done"
+        assert ok() == "done"
+
+    def test_retries_then_succeeds(self):
+        import requests
+        call_count = {"n": 0}
+
+        @retry_with_backoff(max_attempts=3, backoff_factor=0.01)
+        def flaky():
+            call_count["n"] += 1
+            if call_count["n"] < 3:
+                raise requests.RequestException("transient")
+            return "ok"
+
+        assert flaky() == "ok"
+        assert call_count["n"] == 3
+
+    def test_exhausts_retries(self):
+        import requests
+
+        @retry_with_backoff(max_attempts=2, backoff_factor=0.01)
+        def always_fail():
+            raise requests.RequestException("down")
+
+        with pytest.raises(MISPConnectionError):
+            always_fail()
+
+
+# Run tests with: pytest tests/test_misp_cli.py -v

@@ -1,0 +1,23 @@
+# MISP DDoS Event Sample Data
+# This file contains sample CSV rows for testing the bulk upload feature
+# 
+# INSTRUCTIONS:
+# 1. Run: python main.py bulk templates/sample_events.csv --dry-run
+# 2. If validation passes, run: python main.py bulk templates/sample_events.csv
+#
+# NOTE: These are example events with fictional data for testing purposes
+# Includes events with and without TLS fingerprints for comprehensive testing
+
+date,event_name,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
+2026-02-01,Web Server Volumetric Attack,green,203.0.113.50;203.0.113.51;203.0.113.52,,,Large-scale HTTP flood from botnet. Approx 100Gbps traffic sustained for 2 hours. Mitigated with upstream provider assistance.,,,,,,,,,,,,,
+2026-02-01,Encrypted Botnet C2 DDoS,amber,198.51.100.10;198.51.100.11,10.0.0.50,443,Encrypted botnet traffic with known malicious JA3 fingerprint. Traffic analysis indicates Mirai variant communicating over TLS.,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,,t13d190900_9dc949149365_97f8aa674fd9,,,,,,,,,
+2026-02-01,Multi-Vector DDoS with JA4 Family,green,203.0.113.20;203.0.113.21;203.0.113.22,,,Coordinated attack with multiple TLS fingerprints identified across different attack vectors. JA4 family fingerprints captured.,,,,t13d190900_abcd1234efgh_5678ijkl9012,,,,t13h200100_http2client_fingerprint1,,,,
+2026-01-31,NTP Amplification - No TLS,green,198.51.100.30;198.51.100.31,,,NTP amplification attack exploiting monlist command. No TLS involved - UDP reflection attack. Reflectors have been reported.,,,,,,,,,,,,,
+2026-01-31,SSH Brute Force with HASSH,amber,203.0.113.40;203.0.113.41;203.0.113.42,10.0.0.100,22,SSH brute force attack preceding DDoS. HASSH fingerprints captured from attacking clients. Known malicious SSH client signatures detected.,,,,,,b12c77b52b4c289748acb9b10fb10976,ec7378c1a92f5a8dde7e2bfd33dc1556,,,,,
+2026-01-31,JARM Fingerprinted C2 Server,red,198.51.100.50,,,C2 server identified with unique JARM fingerprint. High confidence attribution to known threat actor. Restricted sharing - ongoing investigation.,,,,,2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad,,,,,,,
+2026-01-30,SSDP Reflection Attack,green,203.0.113.60;203.0.113.61;203.0.113.62,,,SSDP reflection attack using vulnerable IoT devices. No TLS fingerprints - UDP-based attack. Botnet of approximately 10000 devices.,,,,,,,,,,,,,
+2026-01-30,Mixed Protocol DDoS with Multiple Fingerprints,green,198.51.100.70;198.51.100.71;198.51.100.72,10.0.0.200;10.0.0.201,443;8443,Complex attack using multiple protocols. TLS traffic shows JA3 and JARM signatures from known malware families.,d5a3f5c9e8b7a6f5e4d3c2b1a0f9e8d7,c3b2a1f0e9d8c7b6a5f4e3d2c1b0a9f8,t12d150800_1234567890ab_cdef12345678,,07d14d16d21d21d00042d43d000000aa61cc6ae5b6a524b86931cf785a0d1e,,,,,,,,
+2026-01-29,Gaming Server UDP Flood,green,203.0.113.70;203.0.113.71,,,UDP flood from gaming-focused botnet. No TLS - pure volumetric UDP attack. Attack lasted 30 minutes. Service restored.,,,,,,,,,,,,,
+2026-01-29,HTTPS Flood with JA3S Server Response,green,198.51.100.80;198.51.100.81,10.0.0.150,443,HTTPS flood attack where we captured both client JA3 and server JA3S fingerprints during analysis.,e7d705a3286e19ea42f587b344ee6865,f4e3d2c1b0a9f8e7d6c5b4a3f2e1d0c9,,,,,,,,,,,
+2026-01-28,DNS over HTTPS DDoS,amber,203.0.113.80;203.0.113.81;203.0.113.82,,,DoH-based DDoS attack tunneling DNS queries over HTTPS. JA4 client fingerprint captured from attacking hosts.,,,,,,,,,,t13t100500_tcp_fingerprint12,t13s100400_tcpserver_fp1234,,
+2026-01-28,Memcached Amplification,clear,198.51.100.90,,,Memcached amplification with high amplification factor. No TLS - UDP-based. Public sharing approved for awareness.,,,,,,,,,,,,,
