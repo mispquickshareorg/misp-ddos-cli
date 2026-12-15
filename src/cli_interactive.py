@@ -15,7 +15,13 @@ from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
 
-from .misp_client import MISPClient, MISPValidationError, MISPConnectionError
+from .misp_client import (
+    EVENT_TYPES,
+    MISPClient,
+    MISPValidationError,
+    MISPConnectionError,
+    normalize_techniques,
+)
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -138,6 +144,50 @@ class InteractiveCLI:
             else:
                 self.console.print(f"[red]❌ {error_message}[/red]")
     
+    @staticmethod
+    def _technique_label(tag: str) -> str:
+        """Human-readable 'Name - TID' taken from a galaxy tag string."""
+        return tag.split('="', 1)[-1].rstrip('"')
+
+    def _prompt_event_type(self) -> str:
+        """Ask which kind of event to create; returns an EVENT_TYPES key."""
+        keys = list(EVENT_TYPES)
+        options = "  ".join(
+            f"{i}) {EVENT_TYPES[k]['label']}" for i, k in enumerate(keys, 1)
+        )
+        choices = {str(i): k for i, k in enumerate(keys, 1)}
+        choice = self._prompt_with_validation(
+            f"[cyan]Event type[/cyan] {options}",
+            lambda x: x.strip() in choices,
+            f"Please enter a number from 1 to {len(keys)}",
+            default="1"
+        )
+        return choices[choice.strip()]
+
+    def _prompt_techniques(self, event_type: str) -> Optional[List[str]]:
+        """Ask which techniques apply (comma-separated numbers); None if skipped."""
+        techniques = EVENT_TYPES[event_type]["techniques"]
+        keys = list(techniques)
+        self.console.print("\n[bold]🛡️  Techniques (Optional)[/bold]\n")
+        for i, key in enumerate(keys, 1):
+            self.console.print(f"  {i}. {self._technique_label(techniques[key])}")
+        self.console.print("[dim]Enter numbers separated by commas, or press Enter to skip[/dim]\n")
+
+        def parse(answer: str) -> Optional[List[str]]:
+            parts = [p.strip() for p in answer.split(",") if p.strip()]
+            if not all(p.isdigit() and 1 <= int(p) <= len(keys) for p in parts):
+                return None
+            return normalize_techniques(event_type, [keys[int(p) - 1] for p in parts])
+
+        answer = self._prompt_with_validation(
+            "[cyan]Techniques[/cyan]",
+            lambda x: parse(x) is not None,
+            f"Enter numbers between 1 and {len(keys)}, separated by commas",
+            default="",
+            allow_empty=True
+        )
+        return parse(answer) or None
+
     def display_welcome(self) -> None:
         """Display welcome banner."""
         welcome_text = """
@@ -161,6 +211,10 @@ This tool will guide you through creating a properly structured DDoS event with:
         """
         self.console.print("\n[bold]📋 Event Information[/bold]\n")
         
+        # Event type
+        event_type = self._prompt_event_type()
+        label = EVENT_TYPES[event_type]["label"]
+        
         # Event name
         event_name = self._prompt_with_validation(
             "[cyan]Event name/title[/cyan]",
@@ -179,7 +233,7 @@ This tool will guide you through creating a properly structured DDoS event with:
         )
         
         # Annotation text
-        self.console.print("\n[dim]Provide annotation text with detailed information about the DDoS attack[/dim]")
+        self.console.print(f"\n[dim]Provide annotation text with detailed information about the {label} activity[/dim]")
         annotation_text = self._prompt_with_validation(
             "[cyan]Annotation text[/cyan]",
             lambda x: len(x.strip()) > 0 and len(x.strip()) <= 5000,
@@ -255,6 +309,11 @@ This tool will guide you through creating a properly structured DDoS event with:
         )
         tlp = tlp_map[tlp_choice]
         
+        # Techniques (only event types that define them, i.e. Artex)
+        techniques = None
+        if EVENT_TYPES[event_type]["techniques"]:
+            techniques = self._prompt_techniques(event_type)
+        
         # TLS Fingerprints (optional)
         self.console.print("\n[bold]🔐 TLS Fingerprints (Optional)[/bold]\n")
         self.console.print("[dim]Supported: ja3, ja3s, ja4, ja4s, ja4h, ja4x, ja4t, ja4ts, ja4ssh, jarm, hassh, hasshserver[/dim]")
@@ -306,7 +365,9 @@ This tool will guide you through creating a properly structured DDoS event with:
             "destination_ips": destination_ips if destination_ips else None,
             "destination_ports": destination_ports if destination_ports else None,
             "tlp": tlp,
-            "tls_fingerprints": tls_fingerprints if tls_fingerprints else None
+            "tls_fingerprints": tls_fingerprints if tls_fingerprints else None,
+            "event_type": event_type,
+            "techniques": techniques
         }
     
     def display_summary(self, event_data: dict) -> None:
@@ -322,12 +383,18 @@ This tool will guide you through creating a properly structured DDoS event with:
         table.add_column("Field", style="cyan")
         table.add_column("Value", style="white")
         
+        event_type = event_data.get("event_type", "ddos")
+        table.add_row("Event Type", EVENT_TYPES[event_type]["label"])
         table.add_row("Event Name", event_data["event_name"])
         table.add_row("Date", event_data["event_date"])
         table.add_row("Attacker IPs", f"{len(event_data['attacker_ips'])} IP(s)")
         if event_data.get('destination_ips'):
             table.add_row("Destination IPs", f"{len(event_data['destination_ips'])} IP(s)")
         table.add_row("TLP Level", event_data["tlp"])
+        if event_data.get("techniques"):
+            known = EVENT_TYPES[event_type]["techniques"]
+            table.add_row("Techniques", ", ".join(
+                self._technique_label(known[t]) for t in event_data["techniques"]))
         table.add_row("Workflow State", "draft")  # Always "draft" - LLM will review and update automatically
         table.add_row("Annotation", event_data["annotation_text"][:100] + "..." if len(event_data["annotation_text"]) > 100 else event_data["annotation_text"])
         
@@ -370,7 +437,7 @@ This tool will guide you through creating a properly structured DDoS event with:
             # Create event
             self.console.print("\n[cyan]📤 Creating event in MISP...[/cyan]")
             
-            result = self.client.create_ddos_event(**event_data)
+            result = self.client.create_event(**event_data)
             
             # Display success
             self.console.print("\n[bold green]✅ Event created successfully![/bold green]\n")

@@ -1790,6 +1790,104 @@ class TestInteractiveCLI:
         # Should not raise
         cli.display_summary(data)
 
+    # --- event type / technique prompts -----------------------------------
+
+    def _script(self, type_answer, technique_answers=None):
+        """Prompt answers for a full session; technique_answers only for Artex."""
+        answers = [type_answer, "Name", "2024-01-01", "Ann", "192.0.2.1", "", "", "2"]
+        if technique_answers is not None:
+            answers.extend(technique_answers)
+        answers.append("")  # no fingerprint type
+        return answers
+
+    def _run_prompts(self, answers):
+        cli = InteractiveCLI(self._make_client())
+        with patch('src.cli_interactive.Prompt.ask', side_effect=answers) as ask:
+            data = cli.prompt_event_details()
+        return data, ask
+
+    def test_prompts_event_type_first(self):
+        data, ask = self._run_prompts(self._script("2", [""]))
+        assert data["event_type"] == "artex"
+        assert "Event type" in ask.call_args_list[0].args[0]
+
+    def test_prompts_event_type_default_ddos(self):
+        data, ask = self._run_prompts(self._script("1"))
+        assert data["event_type"] == "ddos"
+        assert ask.call_args_list[0].kwargs["default"] == "1"
+
+    def test_invalid_event_type_reprompts(self):
+        answers = ["9"] + self._script("2", [""])
+        data, _ = self._run_prompts(answers)
+        assert data["event_type"] == "artex"
+
+    def test_artex_techniques_prompt(self):
+        data, _ = self._run_prompts(self._script("2", ["1,3"]))
+        assert data["techniques"] == ["scanning", "brute-force"]
+
+    def test_artex_techniques_empty_is_none(self):
+        data, _ = self._run_prompts(self._script("2", [""]))
+        assert data["techniques"] is None
+
+    def test_artex_techniques_invalid_reprompts(self):
+        data, _ = self._run_prompts(self._script("2", ["5", "2"]))
+        assert data["techniques"] == ["exploitation"]
+
+    def test_artex_techniques_dedupes_and_tolerates_spaces(self):
+        data, _ = self._run_prompts(self._script("2", [" 3 , 1,3,"]))
+        assert data["techniques"] == ["brute-force", "scanning"]
+
+    def test_ddos_skips_techniques_prompt(self):
+        data, ask = self._run_prompts(self._script("1"))
+        assert data["techniques"] is None
+        assert not any("echnique" in str(c.args[0]) for c in ask.call_args_list)
+
+    def test_annotation_hint_uses_label(self, capsys):
+        self._run_prompts(self._script("2", [""]))
+        assert "about the Artex activity" in capsys.readouterr().out
+
+    def test_summary_shows_type_and_techniques(self, capsys):
+        cli = InteractiveCLI(self._make_client())
+        cli.display_summary({
+            "event_name": "T", "event_date": "2024-01-01",
+            "attacker_ips": ["192.0.2.1"], "annotation_text": "A", "tlp": "green",
+            "event_type": "artex", "techniques": ["scanning", "brute-force"],
+        })
+        out = capsys.readouterr().out
+        assert "Event Type" in out
+        assert "Artex" in out
+        assert "Active Scanning" in out
+        assert "Brute Force" in out
+
+    def test_summary_ddos_has_no_techniques_row(self, capsys):
+        cli = InteractiveCLI(self._make_client())
+        cli.display_summary({
+            "event_name": "T", "event_date": "2024-01-01",
+            "attacker_ips": ["192.0.2.1"], "annotation_text": "A", "tlp": "green",
+            "event_type": "ddos", "techniques": None,
+        })
+        out = capsys.readouterr().out
+        assert "DDoS" in out
+        assert "Techniques" not in out
+
+    def test_run_calls_create_event(self):
+        client = self._make_client()
+        client.create_event = MagicMock(return_value={
+            "event_id": 5, "event_uuid": "u-5", "url": "u", "event_type": "artex"})
+        cli = InteractiveCLI(client)
+        data = {
+            "event_name": "T", "event_date": "2024-01-01",
+            "attacker_ips": ["192.0.2.1"], "destination_ips": None,
+            "destination_ports": None, "annotation_text": "A", "tlp": "green",
+            "tls_fingerprints": None, "event_type": "artex",
+            "techniques": ["scanning"],
+        }
+        with patch.object(cli, 'prompt_event_details', return_value=data):
+            with patch('src.cli_interactive.Confirm.ask', return_value=True):
+                result = cli.run()
+        client.create_event.assert_called_once_with(**data)
+        assert result["event_id"] == 5
+
 
 # ===========================================================================
 # BulkUploadCLI
