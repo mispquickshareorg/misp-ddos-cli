@@ -1,10 +1,12 @@
 # MISP DDoS CLI - Detailed Usage Guide
 
-This guide provides comprehensive examples and workflows for using the MISP DDoS CLI tool.
+This guide provides comprehensive examples and workflows for using the MISP DDoS CLI tool to create **DDoS** and **Artex** events.
 
 ## Table of Contents
 
 1. [Quick Start](#quick-start)
+   - [Event Types](#event-types)
+   - [Update Check](#update-check)
 2. [Interactive Mode Examples](#interactive-mode-examples)
 3. [Bulk Upload Examples](#bulk-upload-examples)
 4. [Export Events Examples](#export-events-examples)
@@ -19,7 +21,7 @@ This guide provides comprehensive examples and workflows for using the MISP DDoS
 
 ```powershell
 # 1. Clone and navigate to repository
-git clone https://github.com/PabloPenguin/misp-ddos-cli.git
+git clone https://github.com/mispquickshareorg/misp-ddos-cli.git
 cd misp-ddos-cli
 
 # 2. Create virtual environment
@@ -50,6 +52,35 @@ python main.py --help
 python main.py test-connection
 ```
 
+### Event Types
+
+Every event is **DDoS** (default) or **Artex**. The type decides the galaxy tag(s) added automatically:
+
+| | DDoS | Artex |
+|---|---|---|
+| Fixed tag | `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"` | `misp-galaxy:tool="ARTEX"` |
+| Techniques | Not allowed | Optional, 0 to 3 |
+
+Artex techniques (key or T-ID, case-insensitive):
+
+| Key | Also accepted | Tag added |
+|---|---|---|
+| `scanning` | `T1595` | `misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"` |
+| `exploitation` | `T1190` | `misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"` |
+| `brute-force` | `T1110` | `misp-galaxy:mitre-attack-pattern="Brute Force - T1110"` |
+
+All events also get a `tlp:` tag (your choice) and `workflow:state="draft"`. Techniques are optional; leave them out if you do not know what each IP did. After upload the tool verifies that MISP attached every expected tag as a galaxy cluster (a plain tag with the same name does not count; if the upload reply lacks the clusters the event is read back once). If one is missing the event still exists as a draft: bulk mode lists it under **Created, tags incomplete** with its full URL and missing tags (not Successful, not Failed; the run exits non-zero), interactive mode shows **Event created but tags incomplete**. Usually the server's galaxies need updating or the API user lacks tagger rights. Fix the tags in MISP; do not upload those rows again.
+
+### Update Check
+
+At startup the tool fetches from GitHub in its own folder and, if you are behind `origin/main`, prints:
+
+```
+Update available: N new commit(s) on main. Run 'git pull' in <dir> to update.
+```
+
+It then carries on. It never pulls or modifies any file; run `git pull` yourself when you want the update. No git, not a checkout, offline or timeout all skip the check quietly. Disable it with `MISP_CHECK_UPDATES=false` in `.env`.
+
 ## Interactive Mode Examples
 
 ### Example 1: Simple DDoS Event
@@ -62,6 +93,7 @@ python main.py interactive
 
 **Input:**
 ```
+Event type 1) DDoS  2) Artex [1]: 1
 Event name: Web Server DDoS Attack
 Event date [2024-10-26]: 2024-10-26
 Annotation text: HTTP flood from botnet targeting e-commerce platform with sustained volumetric traffic
@@ -80,8 +112,26 @@ Submit this event to MISP? [Y/n]: Y
 
 Event ID:       1234
 Event UUID:     5f4dcc3b-5aa7-65d3-b6d5-3bd4e8b9e8a1
-Event URL:      https://server1.tailaa85d9.ts.net/events/view/1234
+Event URL:      https://your-misp-instance.example.com/events/view/1234
 ```
+
+### Example 1b: Artex Event
+
+The first prompt is the event type. Choose `2` for Artex. After the TLP prompt you are asked for techniques (comma-separated numbers, Enter to skip):
+
+```
+Event type 1) DDoS  2) Artex [1]: 2
+Event name: Scan and exploit attempts against web servers
+...
+TLP level (1-4): 2  # green
+Techniques (Optional)
+  1. Active Scanning - T1595
+  2. Exploit Public-Facing Application - T1190
+  3. Brute Force - T1110
+Techniques: 1,2
+```
+
+The summary shows the Event Type and Techniques before you confirm. The event is tagged `misp-galaxy:tool="ARTEX"` plus the chosen techniques.
 
 ### Example 2: Multi-Source DDoS with Ports
 
@@ -208,6 +258,25 @@ DNS Amplification                      1237    i9j0k1l2...
 🎉 All 3 events uploaded successfully!
 ```
 
+### Example 1b: Sample Files (DDoS and Artex)
+
+`templates/` holds two kinds of CSV:
+
+- **Templates** (`ddos_event_template.csv`, `artex_event_template.csv`): instructions and examples are commented out with `#`, only the header is live. Copy one and add your rows. A template alone has no data rows, so it will not upload.
+- **Samples** (`sample_artex_events.csv`, `sample_mixed_events.csv`, plus the older DDoS-only `sample_events.csv` and `bulk_test_50_events.csv`): complete files that pass `--dry-run`.
+
+```bash
+# Artex samples
+python main.py bulk templates/sample_artex_events.csv --dry-run
+python main.py bulk templates/sample_artex_events.csv
+
+# Mixed DDoS + Artex samples
+python main.py bulk templates/sample_mixed_events.csv --dry-run
+python main.py bulk templates/sample_mixed_events.csv
+```
+
+The results table has a Type column so a mixed upload is easy to read. Uploads create real draft events on the server configured in `.env`; use a test instance for practice.
+
 ### Example 2: Dry Run Validation
 
 Validate CSV without uploading to MISP:
@@ -232,9 +301,9 @@ python main.py bulk events_with_errors.csv --skip-invalid
 
 Row    Error
 ────────────────────────────────────────────────────
-  3    Row 3: Invalid victim IP address '999.999.999.999'
-  5    Row 5: Missing required field 'description'
-  7    Row 7: Invalid TLP level 'purple'
+  3    Row 3: Invalid attacker IP address '999.999.999.999'
+  5    Row 5: Missing required field 'annotation_text'
+  7    Row 7: Techniques are only allowed for Artex events
 
 📊 Upload Results
 
@@ -248,15 +317,31 @@ Duration           5.23s
 ⚠️  Partial success: 4 uploaded, 3 failed validation
 ```
 
-### Example 4: Stop on First Error
+### Example 3b: Event Created but Tags Incomplete
 
-Fail fast on validation errors:
+If MISP creates an event but does not attach a galaxy tag (old galaxies on the server, or no tagger rights), the event is listed separately:
 
-```bash
-python main.py bulk events.csv --no-continue-on-error
+```
+⚠️  Created, tags incomplete:
+
+These events exist as drafts — fix tags in MISP, do NOT re-upload these rows.
+
+Event Name                   Event ID  URL                                      Missing Tags
+Artex Port Scanning Campaign     1240  https://misp.example.com/events/view/1240  misp-galaxy:tool="ARTEX"
+  Event 1240: https://misp.example.com/events/view/1240
 ```
 
-**Use Case:** Strict validation for production uploads.
+These events count neither as Successful nor as Failed, and the command exits with code 1. Fix the tags on those events in MISP (or delete them) instead of uploading the rows again.
+
+### Example 4: Validate Everything First
+
+To avoid a partly uploaded file, validate first and fix every reported row:
+
+```bash
+python main.py bulk events.csv --dry-run
+```
+
+**Use Case:** Strict checking for production uploads. Upload only after the dry run is clean.
 
 ## Export Events Examples
 
@@ -422,8 +507,13 @@ python main.py export -o shared/all_events.json --pretty
 ### Template Location
 
 ```bash
-templates/ddos_event_template.csv
+templates/ddos_event_template.csv    # DDoS template
+templates/artex_event_template.csv   # Artex template
+templates/sample_artex_events.csv    # ready-to-run Artex samples
+templates/sample_mixed_events.csv    # ready-to-run mixed samples
 ```
+
+Templates have commented-out examples and a live header; samples are complete files (see "Sample Files" above). Run `python main.py template` for the field help.
 
 ### Field Descriptions
 
@@ -432,7 +522,7 @@ templates/ddos_event_template.csv
 **date**
 - Format: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`
 - Example: `2024-10-26` or `2024-10-26 14:30:00`
-- Description: When the DDoS attack occurred
+- Description: When the activity occurred
 
 **event_name**
 - Format: String (max 255 characters)
@@ -442,7 +532,7 @@ templates/ddos_event_template.csv
 **attacker_ips** (REQUIRED)
 - Format: Semicolon-separated IP addresses
 - Example: `203.0.113.10;203.0.113.11;198.51.100.20`
-- Description: Source/attacker IPs launching the DDoS attack
+- Description: Source/attacker IPs behind the activity
 - Supports: IPv4 and IPv6
 - Limit: Maximum 1000 IPs per event
 
@@ -461,9 +551,19 @@ templates/ddos_event_template.csv
 **annotation_text** (REQUIRED)
 - Format: String (max 5000 characters)
 - Example: `Large-scale volumetric attack from botnet infrastructure targeting critical services`
-- Description: Detailed annotation about the DDoS attack
+- Description: Detailed annotation about the activity
 
 #### Optional Fields
+
+**event_type**
+- Format: `ddos` or `artex` (case-insensitive, spaces around it are ignored)
+- Default: blank or column missing means `ddos`
+- Description: Chooses the fixed galaxy tag (see Event Types)
+
+**techniques**
+- Format: Semicolon-separated: `scanning`, `exploitation`, `brute-force` or `T1595`, `T1190`, `T1110` (case-insensitive; duplicates and empty pieces are ignored)
+- Example: `scanning;exploitation` or `T1190; T1110`
+- Description: Optional extra ATT&CK tags. **Artex rows only**; a DDoS row with techniques is rejected with its row number
 
 **tlp**
 - Format: `clear`, `green`, `amber`, or `red`
@@ -503,17 +603,13 @@ templates/ddos_event_template.csv
 
 **Note on Workflow State**: All events are automatically tagged with `workflow:state="draft"` for LLM review. An automated LLM agent will review events and update the state to "complete" or "rejected". Manual workflow state selection is not available.
 
-**attacker_ports**
-- Format: Semicolon-separated ports
-- Example: `80;443;8080`
-- Description: Source ports used by attackers (optional)
+**Note on column names**: Header names are matched case-insensitively with spaces trimmed (`Event_Type` works). A header that looks like a type or technique column but is not exactly `event_type` or `techniques` (for example `type`, `Event Type`, `technique`) stops the file with an error instead of being ignored, so Artex rows are never uploaded as DDoS by mistake. Other unknown columns are ignored. A row with more filled cells than the header has columns, or with a value under a header column that has no name (for example after trailing commas in the header), is rejected with its row number (empty cells there are fine); a short row counts its missing cells as empty, so a missing required value is reported as a normal row error.
 
-**Note on MITRE ATT&CK**: All events are automatically tagged with the MITRE ATT&CK Galaxy cluster `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"`. No manual attack type selection is needed.
-- Description: Confidence in attribution
+**Note on galaxy tags**: Tags come from the event type, not from a column: DDoS events get `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"`, Artex events get `misp-galaxy:tool="ARTEX"` plus any techniques. There is no field for domains or file hashes; put them in `annotation_text`.
 
 ### CSV Best Practices
 
-1. **UTF-8 Encoding**: Save CSV files as UTF-8
+1. **UTF-8 Encoding**: Save CSV files as UTF-8 (Excel's "CSV UTF-8" with a BOM is fine)
 2. **No Extra Commas**: Ensure descriptions don't contain unescaped commas
 3. **Semicolon Separator**: Use semicolons (`;`) for multiple values
 4. **No Empty Lines**: Remove blank rows between data
@@ -533,7 +629,7 @@ python main.py bulk daily_incidents.csv --dry-run
 python main.py bulk daily_incidents.csv
 
 # 4. Review in MISP web interface
-# Navigate to: https://server1.tailaa85d9.ts.net/events
+# Navigate to: https://your-misp-instance.example.com/events
 ```
 
 ### Workflow 2: Rapid Incident Response
@@ -623,7 +719,7 @@ Failed to connect to MISP: Connection refused
 **Solutions:**
 1. Verify MISP instance is running
 2. Check Tailscale connection: `tailscale status`
-3. Test connectivity: `ping server1.tailaa85d9.ts.net`
+3. Test connectivity: `ping your-misp-instance.example.com`
 4. Verify `MISP_URL` in `.env`
 
 ### Authentication Errors
@@ -666,6 +762,12 @@ CSV missing required columns: {'date', 'annotation_text'}
 2. Check spelling of column names (case-sensitive)
 3. Use provided template as reference
 4. Ensure no extra spaces in headers
+
+**Error:**
+```
+Row 4: Unknown event type 'ddoss'. Must be one of: ddos, artex
+```
+Fix `event_type` (`ddos` or `artex`, or leave blank for DDoS). An unknown technique or techniques on a DDoS row are reported the same way, with the row number; techniques are for Artex rows only.
 
 ## Best Practices
 
@@ -736,14 +838,14 @@ CSV missing required columns: {'date', 'annotation_text'}
 ## Additional Resources
 
 - **MISP DDoS Playbook**: See `Requirements.MD` for full playbook
-- **CSV Template**: `templates/ddos_event_template.csv`
-- **Example Data**: See `examples/` directory (if available)
+- **CSV Templates**: `templates/ddos_event_template.csv`, `templates/artex_event_template.csv`
+- **Sample Data**: `templates/sample_artex_events.csv`, `templates/sample_mixed_events.csv`
 - **Troubleshooting**: See README.md Troubleshooting section
 
 ## Support
 
 For additional help:
-- GitHub Issues: https://github.com/PabloPenguin/misp-ddos-cli/issues
+- GitHub Issues: https://github.com/mispquickshareorg/misp-ddos-cli/issues
 - MISP Documentation: https://www.misp-project.org/documentation/
 
 ---

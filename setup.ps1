@@ -81,7 +81,7 @@ if (-not (Test-Path ".env")) {
     Write-Host "=== MISP Connection Configuration ===" -ForegroundColor Cyan
     Write-Host ""
     
-    $mispUrl = Read-Host "Enter MISP URL (e.g., https://server1.tailaa85d9.ts.net)"
+    $mispUrl = Read-Host "Enter MISP URL (e.g., https://your-misp-instance.example.com)"
     while ([string]::IsNullOrWhiteSpace($mispUrl)) {
         Write-Host "ERROR: MISP URL cannot be empty" -ForegroundColor Red
         $mispUrl = Read-Host "Enter MISP URL"

@@ -1,0 +1,6 @@
+date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
+2026-03-02,Artex Scan Activity - No Techniques,artex,,green,192.0.2.10;192.0.2.11,,,Automated activity observed against exposed services. Techniques not yet classified.,,,,,,,,,,,,
+2026-03-03,Artex Port Scanning Campaign,artex,scanning,green,198.51.100.20,,,Wide port sweep across the perimeter. Related domain: scanner.example.net,,,,,,,,,,,,
+2026-03-04,Artex Multi-Stage Intrusion Attempt,artex,scanning;exploitation;brute-force,amber,203.0.113.30;203.0.113.31,,,Scan followed by exploit attempts and credential guessing. Sample SHA256 (fake): e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855,,,,,,,,,,,,
+2026-03-05,Artex Exploitation Attempt (T-ID form),Artex,T1190; T1110,amber,192.0.2.44,,,Exploit attempts and password guessing against a public web application.,,,,,,,,,,,,
+2026-03-06,Artex Targeted Web Exploitation,artex,exploitation,green,198.51.100.77,192.0.2.20,443,Targeted exploit traffic with a distinctive TLS client fingerprint.,,,t13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb,,,,,,,,,
