@@ -8,7 +8,7 @@ Comprehensive tests covering:
 - MISP client operations
 - Error handling
 - CLI commands (interactive, bulk, export, template, test-connection)
-- Auto-update module
+- Update check module
 - Configuration edge cases
 - TLS fingerprint handling
 """
@@ -28,10 +28,7 @@ from src.misp_client import (
 )
 from src.csv_processor import CSVProcessor, DDoSEventValidator, CSVValidationError
 from src.config import Config, ConfigurationError, setup_logging
-from src.auto_update import (
-    check_git_available, is_git_repository, check_for_updates,
-    pull_updates, auto_update,
-)
+from src.update_check import check_for_update, UpdateStatus
 from src.cli_interactive import InteractiveCLI
 from src.cli_bulk import BulkUploadCLI
 
@@ -378,6 +375,18 @@ class TestConfig:
         assert config.misp_url == "https://misp.example.com"
         assert config.misp_verify_ssl is False
         assert config.misp_timeout == 30
+
+    def test_check_updates_default_true(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+        monkeypatch.setenv("MISP_API_KEY", "valid_api_key_12345")
+        monkeypatch.delenv("MISP_CHECK_UPDATES", raising=False)
+        assert Config().check_updates is True
+
+    def test_check_updates_false(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+        monkeypatch.setenv("MISP_API_KEY", "valid_api_key_12345")
+        monkeypatch.setenv("MISP_CHECK_UPDATES", "false")
+        assert Config().check_updates is False
 
 
 class TestTLSFingerprints:
@@ -1389,128 +1398,62 @@ class TestConfigAdvanced:
 
 
 # ===========================================================================
-# Auto-Update Module
+# Update Check Module
 # ===========================================================================
 
-class TestAutoUpdate:
-    """Tests for the auto_update module."""
+def _git_result(returncode=0, stdout=""):
+    return MagicMock(returncode=returncode, stdout=stdout, stderr="")
 
-    def test_check_git_available_success(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
-            assert check_git_available() is True
 
-    def test_check_git_available_not_found(self):
-        with patch('src.auto_update.subprocess.run', side_effect=FileNotFoundError):
-            assert check_git_available() is False
+class TestUpdateCheck:
+    """Tests for the check-only update_check module."""
 
-    def test_check_git_available_timeout(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 5)):
-            assert check_git_available() is False
+    REPO = Path("/some/repo")
 
-    def test_is_git_repository_true(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
-            assert is_git_repository() is True
+    def _run(self, side_effect):
+        with patch('src.update_check.subprocess.run', side_effect=side_effect):
+            return check_for_update(self.REPO)
 
-    def test_is_git_repository_false(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.CalledProcessError(1, "git")):
-            assert is_git_repository() is False
+    def test_behind_reports_count(self):
+        status = self._run([_git_result(0, ".git\n"), _git_result(0), _git_result(0, "3\n")])
+        assert status.state == "behind"
+        assert status.behind == 3
+        assert "git pull" in status.message
 
-    def test_check_for_updates_available(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            # fetch succeeds, local != remote
-            mock_run.side_effect = [
-                MagicMock(returncode=0),                         # fetch
-                MagicMock(stdout="aaa\n", returncode=0),         # local HEAD
-                MagicMock(stdout="bbb\n", returncode=0),         # remote HEAD
-            ]
-            available, msg = check_for_updates()
-            assert available is True
-            assert "available" in msg.lower()
+    def test_up_to_date(self):
+        status = self._run([_git_result(0, ".git\n"), _git_result(0), _git_result(0, "0\n")])
+        assert status.state == "up_to_date"
+        assert status.behind == 0
 
-    def test_check_for_updates_up_to_date(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.side_effect = [
-                MagicMock(returncode=0),
-                MagicMock(stdout="same\n", returncode=0),
-                MagicMock(stdout="same\n", returncode=0),
-            ]
-            available, msg = check_for_updates()
-            assert available is False
-            assert "up to date" in msg.lower()
+    def test_no_git_skips(self):
+        assert self._run(FileNotFoundError).state == "skipped"
 
-    def test_check_for_updates_fetch_fails(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=1, stderr="fail")
-            available, msg = check_for_updates()
-            assert available is False
+    def test_not_a_repo_skips(self):
+        assert self._run([_git_result(128)]).state == "skipped"
 
-    def test_check_for_updates_timeout(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 10)):
-            available, msg = check_for_updates()
-            assert available is False
-            assert "timeout" in msg.lower()
+    def test_fetch_failure_skips(self):
+        assert self._run([_git_result(0, ".git\n"), _git_result(1)]).state == "skipped"
 
-    def test_pull_updates_success(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(stdout="Updated 3 files", returncode=0)
-            success, msg = pull_updates()
-            assert success is True
+    def test_missing_origin_main_skips(self):
+        status = self._run([_git_result(0, ".git\n"), _git_result(0), _git_result(128)])
+        assert status.state == "skipped"
 
-    def test_pull_updates_already_up_to_date(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(stdout="Already up to date.", returncode=0)
-            success, msg = pull_updates()
-            assert success is True
-            assert "up to date" in msg.lower()
+    def test_timeout_skips(self):
+        assert self._run(subprocess.TimeoutExpired("git", 10)).state == "skipped"
 
-    def test_pull_updates_failure(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.CalledProcessError(1, "git", stderr="conflict")):
-            success, msg = pull_updates()
-            assert success is False
+    def test_unparseable_count_skips(self):
+        status = self._run([_git_result(0, ".git\n"), _git_result(0), _git_result(0, "oops")])
+        assert status.state == "skipped"
 
-    def test_pull_updates_timeout(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 15)):
-            success, msg = pull_updates()
-            assert success is False
-            assert "timed out" in msg.lower()
-
-    def test_auto_update_no_git(self):
-        with patch('src.auto_update.check_git_available', return_value=False):
-            updated, msg = auto_update()
-            assert updated is False
-            assert "not available" in msg.lower()
-
-    def test_auto_update_not_repo(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=False):
-                updated, msg = auto_update()
-                assert updated is False
-                assert "not a git" in msg.lower()
-
-    def test_auto_update_up_to_date(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=True):
-                with patch('src.auto_update.check_for_updates', return_value=(False, "Already up to date")):
-                    updated, msg = auto_update()
-                    assert updated is False
-
-    def test_auto_update_pulls_successfully(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=True):
-                with patch('src.auto_update.check_for_updates', return_value=(True, "Updates available")):
-                    with patch('src.auto_update.pull_updates', return_value=(True, "Success")):
-                        updated, msg = auto_update()
-                        assert updated is True
-
-    def test_auto_update_pull_fails(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=True):
-                with patch('src.auto_update.check_for_updates', return_value=(True, "Updates available")):
-                    with patch('src.auto_update.pull_updates', return_value=(False, "conflict")):
-                        updated, msg = auto_update()
-                        assert updated is False
+    def test_runs_in_repo_dir_and_never_pulls(self):
+        with patch('src.update_check.subprocess.run',
+                   side_effect=[_git_result(0, ".git\n"), _git_result(0), _git_result(0, "1\n")]) as mock_run:
+            check_for_update(self.REPO)
+        assert mock_run.call_count == 3
+        for c in mock_run.call_args_list:
+            assert c.kwargs["cwd"] == self.REPO
+            assert "pull" not in c.args[0]
+            assert c.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
 
 # ===========================================================================
@@ -1782,9 +1725,48 @@ class TestCLICommands:
         assert result.exit_code == 0
         assert "1.0.0" in result.output
 
+    def test_update_notice_printed_when_behind(self):
+        from main import cli
+        status = UpdateStatus("behind", 2, "Update available: 2 new commit(s) on main.")
+        with patch('main.check_for_update', return_value=status):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.check_updates = True
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+                result = CliRunner().invoke(cli, ['template'], obj={})
+        assert result.exit_code == 0
+        assert "Update available" in result.output
+
+    def test_update_check_skipped_when_disabled(self):
+        from main import cli
+        with patch('main.check_for_update') as mock_check:
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.check_updates = False
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+                result = CliRunner().invoke(cli, ['template'], obj={})
+        assert result.exit_code == 0
+        mock_check.assert_not_called()
+
+    def test_update_check_exception_is_swallowed(self):
+        from main import cli
+        with patch('main.check_for_update', side_effect=RuntimeError("boom")):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.check_updates = True
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+                result = CliRunner().invoke(cli, ['template'], obj={})
+        assert result.exit_code == 0
+
     def test_template_command(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             runner = CliRunner()
             result = runner.invoke(cli, ['template'], obj={})
             assert result.exit_code == 0
@@ -1794,7 +1776,7 @@ class TestCLICommands:
 
     def test_test_connection_success(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1814,7 +1796,7 @@ class TestCLICommands:
 
     def test_test_connection_failure(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1841,7 +1823,7 @@ class TestCLICommands:
         f = tmp_path / "events.csv"
         f.write_text(csv)
 
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1868,7 +1850,7 @@ class TestCLICommands:
         from main import cli
         output_file = tmp_path / "export.json"
 
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1900,7 +1882,7 @@ class TestCLICommands:
 
     def test_config_error_on_startup(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config', side_effect=ConfigurationError("missing MISP_URL")):
                 runner = CliRunner()
                 result = runner.invoke(cli, ['test-connection'], obj={})

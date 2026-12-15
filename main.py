@@ -33,7 +33,7 @@ from src.misp_client import MISPClient, MISPClientError, MISPConnectionError
 from src.cli_interactive import InteractiveCLI
 from src.cli_bulk import BulkUploadCLI
 from src.csv_processor import CSVProcessor
-from src.auto_update import auto_update
+from src.update_check import check_for_update
 
 __version__ = "1.0.0"
 
@@ -86,8 +86,9 @@ def cli(ctx, env_file: Optional[str], debug: bool):
     """
     MISP DDoS CLI - Create and manage DDoS events in MISP.
     
-    Automatically checks for updates from GitHub on every run to ensure
-    you're using the latest version.
+    Checks GitHub for a newer version on startup and prints a notice if one
+    is available (it never updates anything; set MISP_CHECK_UPDATES=false
+    to disable the check).
     
     \b
     Available Commands:
@@ -133,26 +134,6 @@ def cli(ctx, env_file: Optional[str], debug: bool):
     # Ensure context object exists
     ctx.ensure_object(dict)
     
-    # Check for updates from GitHub every time the script runs
-    try:
-        console.print("[cyan]Checking for updates from GitHub...[/cyan]")
-        updated, update_message = auto_update(silent=False)
-        if updated:
-            console.print(f"[green]SUCCESS: Updated successfully - {update_message}[/green]")
-            console.print("[yellow]WARNING: Please restart the script to use the latest version[/yellow]\n")
-        else:
-            # Show the status even if no update
-            if "Already up to date" in update_message:
-                console.print(f"[green]OK: {update_message}[/green]\n")
-            elif "Git not available" in update_message or "Not a git repository" in update_message:
-                console.print(f"[dim]INFO: Auto-update skipped - {update_message}[/dim]\n")
-            else:
-                console.print(f"[dim]INFO: {update_message}[/dim]\n")
-    except Exception as e:
-        # Never fail on update check, but inform the user
-        console.print(f"[yellow]WARNING: Could not check for updates - {str(e)}[/yellow]\n")
-        logger.debug(f"Auto-update check failed: {e}")
-    
     try:
         # Load configuration
         config = Config(env_file=env_file)
@@ -180,6 +161,17 @@ def cli(ctx, env_file: Optional[str], debug: bool):
         console.print(f"[red]{str(e)}[/red]")
         logger.exception("Failed to initialize CLI")
         sys.exit(1)
+
+    # Check for a newer version (notice only; never pulls or fails the run)
+    if config.check_updates:
+        try:
+            status = check_for_update(Path(__file__).resolve().parent)
+            if status.state == "behind":
+                console.print(f"[yellow]{status.message}[/yellow]\n")
+            elif status.state == "skipped":
+                console.print(f"[dim]{status.message}[/dim]\n")
+        except Exception as e:
+            logger.debug(f"Update check failed: {e}")
 
 
 @cli.command()
