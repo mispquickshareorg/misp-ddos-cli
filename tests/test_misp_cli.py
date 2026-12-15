@@ -2335,3 +2335,62 @@ class TestShippedTemplatesAndSamples:
             for ip in list(e["attacker_ips"]) + list(e.get("destination_ips") or []):
                 addr = ipaddress.ip_address(ip)
                 assert addr.is_private or any(addr in n for n in allowed), ip
+
+
+def _live_header(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return next(l for l in lines if l.strip() and not l.startswith("#"))
+
+
+def _process_text(tmp_path, header, rows):
+    f = tmp_path / "examples.csv"
+    f.write_text("\n".join([header] + rows) + "\n", encoding="utf-8")
+    return CSVProcessor().process_csv(str(f), skip_invalid=True)
+
+
+class TestExampleRowsAlignWithHeaders:
+    @pytest.mark.parametrize(
+        "path", sorted(TEMPLATES_DIR.glob("*_template.csv")), ids=lambda p: p.name
+    )
+    def test_template_commented_examples_are_valid(self, path, tmp_path):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        start = next(i for i, l in enumerate(lines) if "EXAMPLE ROWS" in l)
+        rows = []
+        for l in lines[start + 1:]:
+            if l.startswith("# ") and l[2:3].isdigit():
+                rows.append(l[2:])
+            elif rows and not l.startswith("# "):
+                break
+        assert len(rows) == 2
+        result = _process_text(tmp_path, _live_header(path), rows)
+        assert result["invalid_rows"] == []
+        assert len(result["valid_events"]) == 2
+
+    def test_template_command_printed_examples_are_valid(self, tmp_path):
+        from main import cli
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
+            output = CliRunner().invoke(cli, ['template'], obj={}).output
+        # Rich wraps long lines; re-join each example block into one row
+        rows = []
+        block = None
+        for l in output.splitlines():
+            if l.startswith("Example"):
+                block = []
+                rows.append(block)
+            elif block is not None and l.strip():
+                block.append(l.strip())
+            elif block is not None:
+                block = None
+        rows = [" ".join(b) for b in rows]
+        assert len(rows) == 3
+        header = _live_header(TEMPLATES_DIR / "ddos_event_template.csv")
+        # Printed examples omit trailing empty columns; pad so only the
+        # leading column alignment is under test
+        width = len(header.split(","))
+        rows = [r + "," * (width - len(next(__import__("csv").reader([r])))) for r in rows]
+        result = _process_text(tmp_path, header, rows)
+        assert result["invalid_rows"] == []
+        types = [e["event_type"] for e in result["valid_events"]]
+        assert sorted(types) == ["artex", "ddos", "ddos"]
+        artex = next(e for e in result["valid_events"] if e["event_type"] == "artex")
+        assert artex["techniques"] == ["scanning", "exploitation"]

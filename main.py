@@ -407,7 +407,7 @@ def template():
     
     console.print("[bold]Example Row:[/bold]")
     console.print(
-        "[dim]2025-10-28,DDoS Botnet Attack,green,"
+        "[dim]2025-10-28,DDoS Botnet Attack,,,green,"
         "203.0.113.10;203.0.113.11,,,"
         "Large-scale DDoS attack from known botnet infrastructure[/dim]\n"
     )
@@ -421,7 +421,7 @@ def template():
     
     console.print("[bold]Example with TLS Fingerprints:[/bold]")
     console.print(
-        "[dim]2025-10-28,Encrypted C2 DDoS,amber,"
+        "[dim]2025-10-28,Encrypted C2 DDoS,ddos,,amber,"
         "198.51.100.5,10.0.0.1,443,"
         "Encrypted botnet traffic,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,"
         ",t13d1516h2_8daaf615_b0da82dd[/dim]\n"
