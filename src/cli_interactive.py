@@ -191,12 +191,12 @@ class InteractiveCLI:
     def display_welcome(self) -> None:
         """Display welcome banner."""
         welcome_text = """
-[bold cyan]MISP DDoS Event Creator[/bold cyan]
-[dim]Interactive mode for creating DDoS events following the Streamlined MISP DDoS Playbook[/dim]
+[bold cyan]MISP Event Creator[/bold cyan]
+[dim]Interactive mode for creating DDoS and Artex events following the Streamlined MISP DDoS Playbook[/dim]
 
-This tool will guide you through creating a properly structured DDoS event with:
+This tool will guide you through creating a properly structured DDoS or Artex event with:
 • Mandatory global tags (TLP, incident type)
-• MITRE ATT&CK patterns
+• MITRE ATT&CK patterns (and Artex technique tags)
 • Structured objects (ip-port, annotation)
 • Automatic workflow state (new)
         """

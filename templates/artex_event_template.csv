@@ -1,0 +1,36 @@
+# MISP Artex Event Bulk Upload Template
+#
+# INSTRUCTIONS:
+# 1. Fill in one row per Artex event and set event_type to artex
+#    (event_type is case-insensitive; blank means DDoS)
+# 2. Required fields are marked with *
+# 3. Use semicolon (;) to separate multiple values in array fields
+# 4. TLP options: green, amber, red, clear (default: green)
+# 5. Events are created as drafts (workflow state is set automatically)
+# 6. Every Artex event is tagged automatically with the fixed tag
+#    misp-galaxy:tool="ARTEX" (do not add it yourself)
+# 7. Date format: YYYY-MM-DD or YYYY-MM-DD HH:MM:SS
+# 8. destination_ips and destination_ports are optional
+#
+# TECHNIQUES (optional, only allowed when event_type is artex):
+# - Semicolon-separated; use a key or the MITRE T-ID (case-insensitive)
+# - scanning     / T1595 = Active Scanning
+# - exploitation / T1190 = Exploit Public-Facing Application
+# - brute-force  / T1110 = Brute Force
+# - Duplicates are collapsed; leave blank for no technique tags
+#
+# DOMAINS AND HASHES:
+# - There are no separate columns. Put domains, URLs and file hashes in
+#   annotation_text so analysts can find them.
+#
+# TLS FINGERPRINT COLUMNS (all optional): ja3, ja3s, ja4, ja4s, ja4h, ja4x,
+# ja4t, ja4ts, ja4ssh, jarm, hassh, hasshserver (semicolon-separated)
+#
+# EXAMPLE ROWS (remove these lines before uploading):
+# 2026-03-02,Artex Port Scanning Campaign,artex,scanning,green,192.0.2.10;192.0.2.11,,,Wide port sweep. Related domain: scanner.example.net,,,,,,,,,,,,
+# 2026-03-04,Artex Multi-Stage Intrusion,artex,T1595;T1190;T1110,amber,198.51.100.5,10.0.0.1,443,"Scan, exploit and brute force from one source",,,t13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb,,,,,,,,,
+#
+# CSV COLUMNS:
+# date*,event_name*,event_type,techniques,tlp,attacker_ips*,destination_ips,destination_ports,annotation_text*,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
+
+date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh

@@ -1,0 +1,7 @@
+date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
+2026-03-10,Volumetric UDP Flood,ddos,,green,203.0.113.60;203.0.113.61,,,UDP flood sustained for 40 minutes against a public service.,,,,,,,,,,,,
+2026-03-10,Artex Scan Wave,artex,scanning,green,192.0.2.70,,,Scanning activity from a single source across many ports.,,,,,,,,,,,,
+2026-03-11,HTTP Flood on Login API,,,amber,198.51.100.80,10.0.1.5,443,Blank event_type defaults to DDoS.,,,,,,,,,,,,
+2026-03-11,Artex Credential Guessing,artex,brute-force,amber,203.0.113.90,,,Repeated login failures from one source.,,,,,,,,,,,,
+2026-03-12,SYN Flood Against Edge Router,ddos,,green,192.0.2.99;192.0.2.100,,,SYN flood from spoofed and real sources.,,,,,,,,,,,,
+2026-03-12,Artex Exploit Chain,artex,T1595;exploitation,red,198.51.100.120,,,Scan followed by exploitation of a public-facing application.,,,,,,,,,,,,

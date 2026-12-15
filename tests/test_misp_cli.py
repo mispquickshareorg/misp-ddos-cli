@@ -2105,6 +2105,9 @@ class TestCLICommands:
             assert "Required Fields" in result.output
             assert "ja3" in result.output
             assert "ja4" in result.output
+            assert "event_type" in result.output
+            assert "techniques" in result.output
+            assert "T1595" in result.output
 
     def test_test_connection_success(self):
         from main import cli
@@ -2261,3 +2264,74 @@ class TestRetryDecorator:
 
 
 # Run tests with: pytest tests/test_misp_cli.py -v
+
+
+# ---------------------------------------------------------------------------
+# Shipped templates and samples
+# ---------------------------------------------------------------------------
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+SHIPPED_SAMPLES = sorted(TEMPLATES_DIR.glob("sample_*.csv")) + [
+    TEMPLATES_DIR / "bulk_test_50_events.csv"
+]
+
+
+def _process_sample(path):
+    return CSVProcessor().process_csv(str(path), skip_invalid=True)
+
+
+class TestShippedTemplatesAndSamples:
+    """Templates and samples shipped in templates/ must stay valid."""
+
+    def test_expected_files_exist(self):
+        for name in (
+            "ddos_event_template.csv",
+            "artex_event_template.csv",
+            "sample_artex_events.csv",
+            "sample_mixed_events.csv",
+        ):
+            assert (TEMPLATES_DIR / name).exists(), name
+
+    @pytest.mark.parametrize("path", SHIPPED_SAMPLES, ids=lambda p: p.name)
+    def test_shipped_samples_validate(self, path):
+        result = _process_sample(path)
+        assert result["invalid_rows"] == []
+        assert len(result["valid_events"]) >= 1
+
+    def test_sample_artex_has_artex_rows(self):
+        events = _process_sample(TEMPLATES_DIR / "sample_artex_events.csv")["valid_events"]
+        assert len(events) == 5
+        assert all(e["event_type"] == "artex" for e in events)
+        used = set()
+        for e in events:
+            used.update(e["techniques"] or [])
+        assert used == {"scanning", "exploitation", "brute-force"}
+        assert any(not e["techniques"] for e in events)
+
+    def test_sample_mixed_has_both_types(self):
+        events = _process_sample(TEMPLATES_DIR / "sample_mixed_events.csv")["valid_events"]
+        types = [e["event_type"] for e in events]
+        assert types.count("ddos") == 3
+        assert types.count("artex") == 3
+
+    @pytest.mark.parametrize(
+        "path", sorted(TEMPLATES_DIR.glob("*_template.csv")), ids=lambda p: p.name
+    )
+    def test_templates_header_complete(self, path):
+        import csv as _csv
+        lines = path.read_text(encoding="utf-8").splitlines()
+        header_line = next(l for l in lines if l.strip() and not l.startswith("#"))
+        header = next(_csv.reader([header_line]))
+        for field in DDoSEventValidator.REQUIRED_FIELDS + ["event_type", "techniques"]:
+            assert field in header
+
+    @pytest.mark.parametrize("path", SHIPPED_SAMPLES, ids=lambda p: p.name)
+    def test_samples_use_documentation_ips(self, path):
+        import ipaddress
+        allowed = [ipaddress.ip_network(n) for n in (
+            "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"
+        )]
+        for e in _process_sample(path)["valid_events"]:
+            for ip in list(e["attacker_ips"]) + list(e.get("destination_ips") or []):
+                addr = ipaddress.ip_address(ip)
+                assert addr.is_private or any(addr in n for n in allowed), ip

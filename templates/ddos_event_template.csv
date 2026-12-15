@@ -10,6 +10,9 @@
 # 6. All events are tagged with MITRE ATT&CK T1498 (Network Denial of Service)
 # 7. Date format: YYYY-MM-DD or YYYY-MM-DD HH:MM:SS
 # 8. destination_ips and destination_ports are optional
+# 9. event_type is optional: leave it blank (or use ddos) for a DDoS event.
+#    Use artex for Artex events (see artex_event_template.csv).
+# 10. techniques is only allowed on artex rows; leave it blank for DDoS
 #
 # TLS FINGERPRINT COLUMNS (all optional):
 # - ja3: JA3 client TLS fingerprint (32-char MD5 hash)
@@ -22,10 +25,10 @@
 # Multiple fingerprints of the same type can be semicolon-separated
 #
 # EXAMPLE ROWS (remove these lines before uploading):
-# 2024-01-15,DDoS Botnet Attack,green,203.0.113.10;203.0.113.11,,,Large-scale DDoS attack from known botnet infrastructure,,,,,,,,,,
-# 2024-01-16,Encrypted C2 DDoS,amber,198.51.100.5,10.0.0.1,443,Encrypted botnet traffic with known JA3,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,,,,,,,,,
+# 2024-01-15,DDoS Botnet Attack,,,green,203.0.113.10;203.0.113.11,,,Large-scale DDoS attack from known botnet infrastructure,,,,,,,,,,
+# 2024-01-16,Encrypted C2 DDoS,ddos,,amber,198.51.100.5,10.0.0.1,443,Encrypted botnet traffic with known JA3,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,,,,,,,,,
 #
 # CSV COLUMNS:
-# date*,event_name*,tlp,attacker_ips*,destination_ips,destination_ports,annotation_text*,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
+# date*,event_name*,event_type,techniques,tlp,attacker_ips*,destination_ips,destination_ports,annotation_text*,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
 
-date,event_name,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
+date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
