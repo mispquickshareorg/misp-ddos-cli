@@ -209,7 +209,7 @@ After upload the tool checks that MISP attached the type tag (`misp-galaxy:tool=
 
 ### Issue: CSV column is not recognised / row has more cells than the header
 
-Header names are matched case-insensitively with spaces trimmed. A header such as `type`, `Event Type` or `technique` is rejected because it looks like `event_type` / `techniques` but is not; rename it. A row with more filled cells than the header has columns (for example `,artex,scanning` appended to an old file without those columns) is rejected: add `event_type` and `techniques` to the header.
+Header names are matched case-insensitively with spaces trimmed. A header such as `type`, `Event Type` or `technique` is rejected because it looks like `event_type` / `techniques` but is not; rename it. A row with more filled cells than the header has columns (for example `,artex,scanning` appended to an old file without those columns) is rejected: add `event_type` and `techniques` to the header. The same applies to a value under a header column with no name, for example when the header row ends in `,,`.
 
 ## Update Check
 

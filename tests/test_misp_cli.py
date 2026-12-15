@@ -2800,3 +2800,50 @@ class TestDocumentationIPsStrict:
         for path in self.NEW_FILES:
             ips = re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", path.read_text(encoding="utf-8"))
             _assert_rfc5737(ips)
+
+
+class TestCsvEmptyHeaderNames:
+    """C1 residual: values under empty-named header columns are never dropped."""
+
+    REQ = "date,event_name,attacker_ips,annotation_text"
+    ROW = "2024-01-01,E,192.0.2.1,Ann"
+
+    @pytest.mark.parametrize("pad,cells", [
+        (",", ",artex"),                  # one trailing empty header name
+        (",,", ",artex,scanning"),        # two trailing empty header names
+        (",,", ",artex,"),                # value only under the first of two empty names
+        (",,", ",,scanning"),             # value only under the last of two empty names
+    ], ids=["one-empty", "two-empty", "first-of-two", "last-of-two"])
+    def test_value_under_empty_header_is_row_error(self, tmp_path, pad, cells):
+        p = _write_csv(tmp_path, self.REQ + pad + "\n" + self.ROW + cells + "\n")
+        with pytest.raises(CSVValidationError) as exc:
+            CSVProcessor().process_csv(p)
+        msg = str(exc.value)
+        assert msg.startswith("Row 2:")
+        for value in [c for c in cells.split(",") if c]:
+            assert value in msg
+
+    def test_empty_header_name_in_middle(self, tmp_path):
+        p = _write_csv(tmp_path, "date,,event_name,attacker_ips,annotation_text\n"
+                       "2024-01-01,artex,E,192.0.2.1,Ann\n")
+        with pytest.raises(CSVValidationError, match="Row 2:.*artex"):
+            CSVProcessor().process_csv(p)
+
+    @pytest.mark.parametrize("pad", [",", ",,"], ids=["one-empty", "two-empty"])
+    def test_empty_values_under_empty_header_are_valid_ddos(self, tmp_path, pad):
+        p = _write_csv(tmp_path, self.REQ + pad + "\n" + self.ROW + pad + "\n" + self.ROW + "\n")
+        result = CSVProcessor().process_csv(p)
+        assert result["invalid_rows"] == []
+        assert [(e["event_type"], e["techniques"]) for e in result["valid_events"]] == [("ddos", None)] * 2
+
+    def test_skip_invalid_continues(self, tmp_path):
+        p = _write_csv(tmp_path, self.REQ + ",,\n" + self.ROW + ",artex,scanning\n" + self.ROW + ",,\n")
+        result = CSVProcessor().process_csv(p, skip_invalid=True)
+        assert len(result["valid_events"]) == 1
+        assert result["invalid_rows"][0][0] == 2
+
+    def test_validator_direct_empty_key(self):
+        row = {"date": "2024-01-01", "event_name": "E", "attacker_ips": "192.0.2.1",
+               "annotation_text": "A", "": "artex"}
+        with pytest.raises(CSVValidationError, match="Row 3:.*artex"):
+            DDoSEventValidator().validate_row(row, 3)
