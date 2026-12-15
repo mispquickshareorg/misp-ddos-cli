@@ -1,7 +1,7 @@
 """
 Bulk Upload CLI Module
 
-Handles batch processing of DDoS events from CSV files with progress tracking.
+Handles batch processing of DDoS and Artex events from CSV files with progress tracking.
 Implements robust error handling and detailed reporting.
 """
 
@@ -16,7 +16,7 @@ from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
 
-from .misp_client import MISPClient, MISPClientError, MISPConnectionError, MISPValidationError
+from .misp_client import MISPClient, MISPClientError, MISPConnectionError, MISPValidationError, EVENT_TYPES
 from .csv_processor import CSVProcessor, CSVValidationError
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 class BulkUploadCLI:
     """
-    Bulk upload handler for processing CSV files with multiple DDoS events.
+    Bulk upload handler for processing CSV files with multiple events (DDoS or Artex).
     
     Features:
     - Progress tracking with rich UI
@@ -185,13 +185,14 @@ This tool will:
                     )
                     
                     # Create event in MISP
-                    result = self.client.create_ddos_event(**event_data)
+                    result = self.client.create_event(**event_data)
                     
                     successful.append({
                         "event_name": event_name,
                         "event_id": result["event_id"],
                         "event_uuid": result["event_uuid"],
-                        "url": result["url"]
+                        "url": result["url"],
+                        "event_type": result.get("event_type", "ddos")
                     })
                     
                     logger.info(
@@ -287,12 +288,16 @@ This tool will:
             
             success_table = Table(show_header=True, header_style="bold green")
             success_table.add_column("Event Name", style="green")
+            success_table.add_column("Type", style="magenta")
             success_table.add_column("Event ID", justify="right", style="cyan")
             success_table.add_column("UUID", style="dim")
             
             for event in results["successful"][:20]:  # Show first 20
                 success_table.add_row(
                     event["event_name"][:50],
+                    EVENT_TYPES.get(event.get("event_type", "ddos"), {}).get(
+                        "label", str(event.get("event_type", "ddos"))
+                    ),
                     str(event["event_id"]),
                     event["event_uuid"][:8] + "..."
                 )
@@ -300,6 +305,7 @@ This tool will:
             if len(results["successful"]) > 20:
                 success_table.add_row(
                     f"[dim]... and {len(results['successful']) - 20} more[/dim]",
+                    "",
                     "",
                     ""
                 )

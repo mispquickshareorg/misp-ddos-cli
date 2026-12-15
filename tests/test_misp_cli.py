@@ -352,6 +352,66 @@ class TestCSVProcessor:
             self.processor.process_csv(str(test_file))
 
 
+class TestCsvEventTypeColumns:
+    """event_type / techniques columns in the CSV validator and processor."""
+
+    def setup_method(self):
+        self.validator = DDoSEventValidator()
+
+    def _row(self, **extra):
+        row = {"date": "2024-01-01", "event_name": "E",
+               "attacker_ips": "192.0.2.1", "annotation_text": "A"}
+        row.update(extra)
+        return row
+
+    def test_event_type_column_absent_defaults_ddos(self):
+        data = self.validator.validate_row(self._row(), 2)
+        assert data["event_type"] == "ddos"
+        assert data["techniques"] is None
+
+    def test_event_type_blank_defaults_ddos(self):
+        data = self.validator.validate_row(self._row(event_type="  ", techniques=""), 2)
+        assert data["event_type"] == "ddos"
+        assert data["techniques"] is None
+
+    def test_event_type_case_and_spaces(self):
+        data = self.validator.validate_row(self._row(event_type=" ARTEX "), 2)
+        assert data["event_type"] == "artex"
+
+    def test_unknown_event_type_row_error(self):
+        with pytest.raises(CSVValidationError) as exc:
+            self.validator.validate_row(self._row(event_type="artx"), 2)
+        assert "Row 2" in str(exc.value)
+        assert "artx" in str(exc.value)
+
+    def test_techniques_messy_cell(self):
+        data = self.validator.validate_row(
+            self._row(event_type="artex",
+                      techniques=" Scanning ; ;T1595;exploitation "), 2)
+        assert data["techniques"] == ["scanning", "exploitation"]
+
+    def test_techniques_on_ddos_row_error(self):
+        with pytest.raises(CSVValidationError) as exc:
+            self.validator.validate_row(self._row(techniques="scanning"), 4)
+        assert "Row 4" in str(exc.value)
+
+    def test_unknown_technique_row_error(self):
+        with pytest.raises(CSVValidationError) as exc:
+            self.validator.validate_row(
+                self._row(event_type="artex", techniques="nope"), 5)
+        assert "Row 5" in str(exc.value)
+
+    def test_utf8_bom_csv_reads(self, tmp_path):
+        f = tmp_path / "bom.csv"
+        f.write_text(
+            "\ufeffdate,event_name,attacker_ips,annotation_text,event_type\n"
+            "2024-01-01,E,192.0.2.1,Ann,artex\n",
+            encoding="utf-8")
+        result = CSVProcessor().process_csv(str(f))
+        assert len(result["valid_events"]) == 1
+        assert result["valid_events"][0]["event_type"] == "artex"
+
+
 class TestConfig:
     """Tests for Config class."""
     
@@ -1854,6 +1914,24 @@ class TestBulkUploadCLI:
         with patch.object(bulk, 'validate_csv', side_effect=KeyboardInterrupt):
             result = bulk.run(str(f))
             assert result is None
+
+    def test_bulk_calls_create_event_with_type(self, capsys):
+        client = self._make_client()
+        client.create_event = MagicMock(return_value={
+            "event_id": 7, "event_uuid": "uuid-7777", "url": "u",
+            "event_name": "E", "event_type": "artex"})
+        bulk = BulkUploadCLI(client)
+        events = [{"event_name": "E", "event_date": "2024-01-01",
+                   "attacker_ips": ["192.0.2.1"], "annotation_text": "A",
+                   "tlp": "green", "event_type": "artex",
+                   "techniques": ["scanning"]}]
+        results = bulk.upload_events(events)
+        kwargs = client.create_event.call_args.kwargs
+        assert kwargs["event_type"] == "artex"
+        assert kwargs["techniques"] == ["scanning"]
+        assert results["successful"][0]["event_type"] == "artex"
+        bulk.display_results(results)
+        assert "Artex" in capsys.readouterr().out
 
     def test_display_results_no_crash(self):
         client = self._make_client()

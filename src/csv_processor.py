@@ -1,7 +1,7 @@
 """
 CSV Validator and Processor
 
-Validates and processes CSV files for bulk MISP DDoS event uploads.
+Validates and processes CSV files for bulk MISP event uploads (DDoS and Artex).
 Implements comprehensive validation following secure-by-design principles.
 """
 
@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 from datetime import datetime
 import re
+
+from .misp_client import (
+    MISPValidationError, normalize_event_type, normalize_techniques
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,7 +26,7 @@ class CSVValidationError(Exception):
 
 class DDoSEventValidator:
     """
-    Validator for DDoS event data conforming to MISP DDoS Playbook.
+    Validator for event data (DDoS or Artex) for bulk MISP uploads.
     
     Validates:
     - Required fields presence
@@ -57,7 +61,9 @@ class DDoSEventValidator:
         "ja4ssh",
         "jarm",
         "hassh",
-        "hasshserver"
+        "hasshserver",
+        "event_type",
+        "techniques"
     ]
     
     VALID_TLP_LEVELS = ["clear", "green", "amber", "red"]
@@ -278,6 +284,17 @@ class DDoSEventValidator:
                 f"Must be one of {self.VALID_TLP_LEVELS}"
             )
         
+        # Event type and techniques (optional; blank/missing -> ddos / none)
+        event_type = "ddos"
+        techniques = None
+        try:
+            event_type = normalize_event_type(row.get("event_type"))
+            techniques_cell = (row.get("techniques") or "").strip()
+            technique_items = [t for t in techniques_cell.split(";") if t.strip()]
+            techniques = normalize_techniques(event_type, technique_items) or None
+        except MISPValidationError as e:
+            errors.append(f"Row {row_number}: {e}")
+        
         if errors:
             raise CSVValidationError("\n".join(errors))
         
@@ -313,13 +330,15 @@ class DDoSEventValidator:
             "destination_ports": destination_ports if destination_ports else None,
             "annotation_text": annotation_text,
             "tlp": tlp if tlp else "green",
-            "tls_fingerprints": tls_fingerprints if tls_fingerprints else None
+            "tls_fingerprints": tls_fingerprints if tls_fingerprints else None,
+            "event_type": event_type,
+            "techniques": techniques
         }
 
 
 class CSVProcessor:
     """
-    Secure CSV file processor for bulk DDoS event uploads.
+    Secure CSV file processor for bulk event uploads (DDoS and Artex).
     
     Features:
     - Path traversal prevention
@@ -425,7 +444,7 @@ class CSVProcessor:
         
         try:
             # Stream CSV file line by line
-            with open(filepath, 'r', encoding='utf-8', newline='') as csvfile:
+            with open(filepath, 'r', encoding='utf-8-sig', newline='') as csvfile:
                 # Skip comment lines (starting with #)
                 content_lines = []
                 for line in csvfile:
