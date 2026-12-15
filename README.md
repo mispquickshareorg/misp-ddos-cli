@@ -56,7 +56,7 @@ Artex techniques (CSV: semicolon-separated; the key or the T-ID both work, case-
 | `exploitation` | `T1190` | `misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"` |
 | `brute-force` | `T1110` | `misp-galaxy:mitre-attack-pattern="Brute Force - T1110"` |
 
-Techniques are optional: if you only have an IP list and do not know what each IP did, leave them out. After upload the tool checks that MISP really attached every expected tag. If one is missing (for example the server's galaxies are out of date, or the API user cannot tag), the event still exists as a draft and the tool reports an error naming the missing tags and the event URL.
+Techniques are optional: if you only have an IP list and do not know what each IP did, leave them out. After upload the tool checks that MISP attached every expected tag **as a galaxy cluster** (a plain tag with the same name does not count); if the upload reply does not list the clusters, it reads the event back once. If a tag is missing (for example the server's galaxies are out of date, or the API user cannot tag), the event still exists as a draft. Bulk mode lists it under **Created, tags incomplete** with its full URL and the missing tags (it is not counted as Successful or Failed, and the run exits non-zero); interactive mode shows **Event created but tags incomplete**. Fix the tags in MISP and do not upload those rows again, or you get duplicate events.
 
 **Note**: The workflow state is automatically set to "draft" for all new events. An LLM agent will review events and update the state to "complete" or "rejected" as part of the automated review workflow.
 
@@ -382,13 +382,13 @@ python main.py template
 - `jarm` - JARM server fingerprints (62-char hex)
 - `hassh`, `hasshserver` - SSH fingerprints (32-char MD5)
 
-Notes: UTF-8 files saved by Excel (with a BOM) are accepted. Unknown event types, unknown techniques, or techniques on a DDoS row are reported with the row number. Domains and file hashes have no field of their own; put them in `annotation_text`.
+Notes: UTF-8 files saved by Excel (with a BOM) are accepted. Column names are matched case-insensitively with spaces trimmed (`Event_Type` works). A column that looks like a type or technique column but is not exactly `event_type` or `techniques` (for example `type` or `Event Type`) stops the file with an error, so Artex rows are never uploaded as DDoS by mistake; other unknown columns are ignored. A row with more filled cells than the header has columns is rejected (empty trailing cells are fine); a short row counts its missing cells as empty. Unknown event types, unknown techniques, or techniques on a DDoS row are reported with the row number. Domains and file hashes have no field of their own; put them in `annotation_text`.
 
 **Example CSV** (a DDoS row without a type, a DDoS row with explicit type, and Artex rows):
 ```csv
 date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text
 2026-03-10,Volumetric UDP Flood,ddos,,green,203.0.113.60;203.0.113.61,,,UDP flood sustained for 40 minutes
-2026-03-11,HTTP Flood on Login API,,,amber,198.51.100.80,10.0.1.5,443,Blank event_type means DDoS
+2026-03-11,HTTP Flood on Login API,,,amber,198.51.100.80,192.0.2.5,443,Blank event_type means DDoS
 2026-03-03,Artex Port Scanning Campaign,artex,scanning,green,198.51.100.20,,,Wide port sweep across the perimeter
 2026-03-04,Artex Multi-Stage Attempt,artex,scanning;exploitation;brute-force,amber,203.0.113.30,,,Scan then exploit then credential guessing
 2026-03-05,Artex Exploit Attempt,Artex,T1190; T1110,amber,192.0.2.44,,,Exploit and password guessing using T-IDs

@@ -205,7 +205,11 @@ A copied template with no rows of your own gives "No valid events": the examples
 
 ### Issue: Upload error says a tag is missing (event already created)
 
-After upload the tool checks that MISP attached the type tag (`misp-galaxy:tool="ARTEX"` or the T1498 tag) and every technique tag. If one is missing the event **already exists as a draft** (the error gives its URL). Update the galaxies on the MISP server and check the API user has tagger rights, then fix the tags on that event or delete it.
+After upload the tool checks that MISP attached the type tag (`misp-galaxy:tool="ARTEX"` or the T1498 tag) and every technique tag as a **galaxy cluster**; a plain tag with the same name does not count. If one is missing the event **already exists as a draft**. Bulk mode lists it under **Created, tags incomplete** with its full URL and missing tags (not as Failed; the run exits with code 1); interactive mode shows **Event created but tags incomplete**. Update the galaxies on the MISP server and check the API user has tagger rights, then fix the tags on that event or delete it. **Do not re-upload those rows**: that creates duplicate events.
+
+### Issue: CSV column is not recognised / row has more cells than the header
+
+Header names are matched case-insensitively with spaces trimmed. A header such as `type`, `Event Type` or `technique` is rejected because it looks like `event_type` / `techniques` but is not; rename it. A row with more filled cells than the header has columns (for example `,artex,scanning` appended to an old file without those columns) is rejected: add `event_type` and `techniques` to the header.
 
 ## Update Check
 

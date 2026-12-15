@@ -69,7 +69,7 @@ Artex techniques (key or T-ID, case-insensitive):
 | `exploitation` | `T1190` | `misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"` |
 | `brute-force` | `T1110` | `misp-galaxy:mitre-attack-pattern="Brute Force - T1110"` |
 
-All events also get a `tlp:` tag (your choice) and `workflow:state="draft"`. Techniques are optional; leave them out if you do not know what each IP did. After upload the tool verifies that MISP attached every expected tag; if one is missing the event still exists as a draft and the error names the missing tags and the event URL (usually the server's galaxies need updating or the API user lacks tagger rights).
+All events also get a `tlp:` tag (your choice) and `workflow:state="draft"`. Techniques are optional; leave them out if you do not know what each IP did. After upload the tool verifies that MISP attached every expected tag as a galaxy cluster (a plain tag with the same name does not count; if the upload reply lacks the clusters the event is read back once). If one is missing the event still exists as a draft: bulk mode lists it under **Created, tags incomplete** with its full URL and missing tags (not Successful, not Failed; the run exits non-zero), interactive mode shows **Event created but tags incomplete**. Usually the server's galaxies need updating or the API user lacks tagger rights. Fix the tags in MISP; do not upload those rows again.
 
 ### Update Check
 
@@ -317,6 +317,22 @@ Duration           5.23s
 ⚠️  Partial success: 4 uploaded, 3 failed validation
 ```
 
+### Example 3b: Event Created but Tags Incomplete
+
+If MISP creates an event but does not attach a galaxy tag (old galaxies on the server, or no tagger rights), the event is listed separately:
+
+```
+⚠️  Created, tags incomplete:
+
+These events exist as drafts — fix tags in MISP, do NOT re-upload these rows.
+
+Event Name                   Event ID  URL                                      Missing Tags
+Artex Port Scanning Campaign     1240  https://misp.example.com/events/view/1240  misp-galaxy:tool="ARTEX"
+  Event 1240: https://misp.example.com/events/view/1240
+```
+
+These events count neither as Successful nor as Failed, and the command exits with code 1. Fix the tags on those events in MISP (or delete them) instead of uploading the rows again.
+
 ### Example 4: Validate Everything First
 
 To avoid a partly uploaded file, validate first and fix every reported row:
@@ -506,7 +522,7 @@ Templates have commented-out examples and a live header; samples are complete fi
 **date**
 - Format: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`
 - Example: `2024-10-26` or `2024-10-26 14:30:00`
-- Description: When the DDoS attack occurred
+- Description: When the activity occurred
 
 **event_name**
 - Format: String (max 255 characters)
@@ -516,7 +532,7 @@ Templates have commented-out examples and a live header; samples are complete fi
 **attacker_ips** (REQUIRED)
 - Format: Semicolon-separated IP addresses
 - Example: `203.0.113.10;203.0.113.11;198.51.100.20`
-- Description: Source/attacker IPs launching the DDoS attack
+- Description: Source/attacker IPs behind the activity
 - Supports: IPv4 and IPv6
 - Limit: Maximum 1000 IPs per event
 
@@ -535,7 +551,7 @@ Templates have commented-out examples and a live header; samples are complete fi
 **annotation_text** (REQUIRED)
 - Format: String (max 5000 characters)
 - Example: `Large-scale volumetric attack from botnet infrastructure targeting critical services`
-- Description: Detailed annotation about the DDoS attack
+- Description: Detailed annotation about the activity
 
 #### Optional Fields
 
@@ -586,6 +602,8 @@ Templates have commented-out examples and a live header; samples are complete fi
 - Description: HASSH SSH server fingerprint
 
 **Note on Workflow State**: All events are automatically tagged with `workflow:state="draft"` for LLM review. An automated LLM agent will review events and update the state to "complete" or "rejected". Manual workflow state selection is not available.
+
+**Note on column names**: Header names are matched case-insensitively with spaces trimmed (`Event_Type` works). A header that looks like a type or technique column but is not exactly `event_type` or `techniques` (for example `type`, `Event Type`, `technique`) stops the file with an error instead of being ignored, so Artex rows are never uploaded as DDoS by mistake. Other unknown columns are ignored. A row with more filled cells than the header has columns is rejected with its row number (empty trailing cells are fine); a short row counts its missing cells as empty, so a missing required value is reported as a normal row error.
 
 **Note on galaxy tags**: Tags come from the event type, not from a column: DDoS events get `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"`, Artex events get `misp-galaxy:tool="ARTEX"` plus any techniques. There is no field for domains or file hashes; put them in `annotation_text`.
 

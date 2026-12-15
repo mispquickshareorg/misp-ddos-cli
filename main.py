@@ -318,7 +318,7 @@ def bulk(
         
         if result:
             # Exit with error if there were failures (unless dry run)
-            if not dry_run and result.get('failed'):
+            if not dry_run and (result.get('failed') or result.get('tags_incomplete')):
                 sys.exit(1)
             sys.exit(0)
         else:
@@ -422,7 +422,7 @@ def template():
     console.print("[bold]Example with TLS Fingerprints:[/bold]")
     console.print(
         "[dim]2025-10-28,Encrypted C2 DDoS,ddos,,amber,"
-        "198.51.100.5,10.0.0.1,443,"
+        "198.51.100.5,192.0.2.1,443,"
         "Encrypted botnet traffic,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,"
         ",t13d1516h2_8daaf615_b0da82dd[/dim]\n"
     )

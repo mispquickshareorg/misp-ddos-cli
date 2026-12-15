@@ -14,12 +14,14 @@ from rich.prompt import Prompt, Confirm
 from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
+from rich.markup import escape
 
 from .misp_client import (
     EVENT_TYPES,
     MISPClient,
     MISPValidationError,
     MISPConnectionError,
+    MISPTagCheckError,
     normalize_techniques,
 )
 
@@ -453,6 +455,18 @@ This tool will guide you through creating a properly structured DDoS or Artex ev
             self.console.print(success_table)
             
             return result
+            
+        except MISPTagCheckError as e:
+            self.console.print(
+                "\n[bold yellow]⚠️  Event created but tags incomplete[/bold yellow]"
+            )
+            self.console.print(f"[yellow]{escape(str(e))}[/yellow]")
+            self.console.print(
+                "[yellow]The event exists as a draft: fix its tags in MISP, "
+                "do not create it again.[/yellow]"
+            )
+            logger.error(f"Tag check failed: {e}")
+            return None
             
         except MISPValidationError as e:
             self.console.print(f"\n[bold red]❌ Validation Error:[/bold red]")

@@ -4,6 +4,8 @@ Update Check Module
 Check-only: reports whether the local checkout is behind origin/main.
 Never pulls or modifies the working tree. Any problem (no git, not a
 repository, no network, no origin/main, timeout) results in a quiet skip.
+Git never gets a terminal or stdin, so it cannot wait on a credential or
+passphrase prompt.
 """
 
 import logging
@@ -38,22 +40,47 @@ def check_for_update(repo_dir: Path, timeout: int = 10) -> UpdateStatus:
     Returns:
         UpdateStatus describing the result. Never raises for git problems.
     """
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    env = {
+        **os.environ,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o ConnectTimeout=5",
+        "GCM_INTERACTIVE": "never",
+        "GIT_HTTP_LOW_SPEED_LIMIT": "1000",
+        "GIT_HTTP_LOW_SPEED_TIME": "5",
+    }
 
     def git(*args: str) -> "subprocess.CompletedProcess":
         return subprocess.run(
             ["git", *args],
             cwd=repo_dir,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=timeout,
             env=env,
         )
 
+    def same_dir(a: str, b: Path) -> bool:
+        return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
+
     try:
-        if git("rev-parse", "--git-dir").returncode != 0:
+        top = git("rev-parse", "--show-toplevel")
+        if top.returncode != 0:
             return _skipped("not a git repository")
-        if git("fetch", "origin").returncode != 0:
+        if not same_dir(top.stdout.strip(), repo_dir):
+            return _skipped("not the tool's own git checkout")
+        # No pipes for fetch: on timeout nothing can keep the call waiting
+        # on output held open by git's helper processes.
+        fetch = subprocess.run(
+            ["git", "fetch", "origin"],
+            cwd=repo_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+            env=env,
+        )
+        if fetch.returncode != 0:
             return _skipped("fetch failed")
         result = git("rev-list", "--count", "HEAD..origin/main")
         if result.returncode != 0:

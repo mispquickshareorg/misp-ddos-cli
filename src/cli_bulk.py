@@ -15,8 +15,12 @@ from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeEl
 from rich.table import Table
 from rich.panel import Panel
 from rich import print as rprint
+from rich.markup import escape
 
-from .misp_client import MISPClient, MISPClientError, MISPConnectionError, MISPValidationError, EVENT_TYPES
+from .misp_client import (
+    MISPClient, MISPClientError, MISPConnectionError, MISPValidationError,
+    MISPTagCheckError, EVENT_TYPES,
+)
 from .csv_processor import CSVProcessor, CSVValidationError
 
 logger = logging.getLogger(__name__)
@@ -151,11 +155,14 @@ This tool will:
             continue_on_error: If True, continue on individual event failures
         
         Returns:
-            Dictionary containing upload results and statistics
+            Dictionary containing upload results and statistics. Events that
+            MISP created without every expected tag go to "tags_incomplete"
+            (neither successful nor failed: they exist and must not be re-uploaded).
         """
         total_events = len(events)
         successful = []
         failed = []
+        tags_incomplete = []
         start_time = time.time()
         
         self.console.print(f"\n[cyan]📤 Uploading {total_events} event(s) to MISP...[/cyan]\n")
@@ -200,6 +207,25 @@ This tool will:
                         extra={"event_id": result["event_id"], "event_name": event_name}
                     )
                     
+                except MISPTagCheckError as e:
+                    tags_incomplete.append({
+                        "event_name": event_name,
+                        "event_id": e.event_id,
+                        "url": e.url,
+                        "missing": list(e.missing),
+                        "error": str(e),
+                        "event_index": idx
+                    })
+                    
+                    logger.error(
+                        f"Event {idx}/{total_events} created but tags incomplete",
+                        extra={"event_name": event_name, "error": str(e)}
+                    )
+                    
+                    if not continue_on_error:
+                        progress.update(upload_task, completed=total_events)
+                        break
+                
                 except (MISPValidationError, MISPConnectionError, MISPClientError) as e:
                     error_msg = str(e)
                     failed.append({
@@ -242,6 +268,7 @@ This tool will:
             "total": total_events,
             "successful": successful,
             "failed": failed,
+            "tags_incomplete": tags_incomplete,
             "duration_seconds": duration
         }
     
@@ -263,6 +290,11 @@ This tool will:
         summary_table.add_row(
             "Successful",
             f"[green]{len(results['successful'])}[/green]"
+        )
+        tags_incomplete = results.get("tags_incomplete") or []
+        summary_table.add_row(
+            "Created, tags incomplete",
+            f"[yellow]{len(tags_incomplete)}[/yellow]"
         )
         summary_table.add_row(
             "Failed",
@@ -311,6 +343,39 @@ This tool will:
                 )
             
             self.console.print(success_table)
+        
+        # Events created without every expected tag (never truncated)
+        if tags_incomplete:
+            self.console.print(
+                "\n[bold yellow]⚠️  Created, tags incomplete:[/bold yellow]\n"
+            )
+            self.console.print(
+                "[yellow]These events exist as drafts — fix tags in MISP, "
+                "do NOT re-upload these rows.[/yellow]\n"
+            )
+            
+            tags_table = Table(show_header=True, header_style="bold yellow")
+            tags_table.add_column("Event Name", style="yellow", overflow="fold")
+            tags_table.add_column("Event ID", justify="right", style="cyan")
+            tags_table.add_column("URL", style="cyan", overflow="fold")
+            tags_table.add_column("Missing Tags", style="red", overflow="fold")
+            
+            for event in tags_incomplete:
+                tags_table.add_row(
+                    escape(str(event["event_name"])),
+                    escape(str(event["event_id"])),
+                    escape(str(event["url"])),
+                    escape("\n".join(event["missing"]))
+                )
+            
+            self.console.print(tags_table)
+            
+            # Plain lines too, so long URLs can be copied without table folding
+            for event in tags_incomplete:
+                self.console.print(
+                    f"  Event {escape(str(event['event_id']))}: {escape(str(event['url']))}",
+                    soft_wrap=True
+                )
         
         # Failed events
         if results["failed"]:
@@ -388,16 +453,20 @@ This tool will:
             self.display_results(upload_results)
             
             # Final status
-            if len(upload_results["failed"]) == 0:
+            n_ok = len(upload_results["successful"])
+            n_failed = len(upload_results["failed"])
+            n_incomplete = len(upload_results.get("tags_incomplete") or [])
+            if n_failed == 0 and n_incomplete == 0:
                 self.console.print(
-                    f"\n[bold green]🎉 All {len(upload_results['successful'])} "
+                    f"\n[bold green]🎉 All {n_ok} "
                     f"events uploaded successfully![/bold green]"
                 )
-            elif len(upload_results["successful"]) > 0:
+            elif n_ok > 0 or n_incomplete > 0:
                 self.console.print(
                     f"\n[bold yellow]⚠️  Partial success: "
-                    f"{len(upload_results['successful'])} uploaded, "
-                    f"{len(upload_results['failed'])} failed[/bold yellow]"
+                    f"{n_ok} uploaded, "
+                    f"{n_incomplete} created with tags incomplete, "
+                    f"{n_failed} failed[/bold yellow]"
                 )
             else:
                 self.console.print(

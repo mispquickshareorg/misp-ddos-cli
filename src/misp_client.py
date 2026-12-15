@@ -36,6 +36,21 @@ class MISPValidationError(MISPClientError):
     pass
 
 
+class MISPTagCheckError(MISPValidationError):
+    """
+    Raised when an event was created but MISP did not attach every expected
+    galaxy tag. The event exists (as a draft): fix its tags in MISP, do not
+    upload it again.
+    """
+
+    def __init__(self, message: str, event_id: Any = None, url: str = "",
+                 missing: Optional[List[str]] = None):
+        super().__init__(message)
+        self.event_id = event_id
+        self.url = url
+        self.missing = list(missing or [])
+
+
 # Event types supported by create_event. Each entry lists the galaxy tags every
 # event of that type carries and the optional technique tags (canonical key -> tag).
 EVENT_TYPES: Dict[str, Dict[str, Any]] = {
@@ -90,6 +105,8 @@ def normalize_techniques(
     Accepts keys or T-IDs, case-insensitive and trimmed; empty entries are
     ignored and duplicates collapsed, keeping first-seen order.
     """
+    if isinstance(techniques, str):
+        techniques = [techniques]
     pieces = [str(t).strip().lower() for t in (techniques or [])]
     pieces = [p for p in pieces if p]
     if not pieces:
@@ -111,6 +128,25 @@ def normalize_techniques(
         if key not in result:
             result.append(key)
     return result
+
+
+def missing_tags(expected: Iterable[str], event: Any) -> List[str]:
+    """
+    Return the expected tags that are not attached to a MISP event.
+
+    A ``misp-galaxy:`` tag only counts when MISP resolved it to a galaxy
+    cluster (event.galaxies[*].clusters[*].tag_name); a plain tag with the
+    same name does not. Other tags are looked up in event.tags.
+    """
+    clusters = set()
+    for galaxy in (getattr(event, "galaxies", None) or []):
+        for cluster in (getattr(galaxy, "clusters", None) or []):
+            clusters.add(getattr(cluster, "tag_name", None))
+    tags = {getattr(t, "name", None) for t in (getattr(event, "tags", None) or [])}
+    return [
+        t for t in expected
+        if t not in (clusters if t.startswith("misp-galaxy:") else tags)
+    ]
 
 
 def retry_with_backoff(
@@ -191,9 +227,6 @@ class MISPClient:
     # Using only standard MISP taxonomies that actually exist
     
     LOCAL_WORKFLOW_TAG = "workflow:state=\"draft\""
-    
-    # MITRE ATT&CK T1498 Galaxy Cluster - Network Denial of Service (DDoS-specific)
-    MITRE_GALAXY_CLUSTER = 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"'
     
     VALID_TLP_LEVELS = ["clear", "green", "amber", "red"]
     
@@ -500,8 +533,10 @@ class MISPClient:
             Dictionary containing the created event details (including event_type)
         
         Raises:
-            MISPValidationError: If input validation fails, or MISP did not apply
-                the event type's tags after upload
+            MISPValidationError: If input validation fails
+            MISPTagCheckError: If the event was created but MISP did not attach
+                every expected galaxy tag as a galaxy cluster (the event exists
+                as a draft; carries event_id, url and missing)
             MISPConnectionError: If event creation fails
         
         Note:
@@ -732,19 +767,17 @@ class MISPClient:
             )
             raise MISPClientError(f"Unexpected error: {str(e)}") from e
         
-        # Tag check sits outside the try/except above so the validation error is
-        # neither re-wrapped as MISPClientError nor retried.
+        # Tag check sits outside the try/except above so the error is neither
+        # re-wrapped as MISPClientError nor retried (the event already exists).
         event_url = f"{self.url}/events/view/{event_id}"
-        present = {t.name for t in (getattr(response, "tags", None) or [])}
-        for galaxy in (getattr(response, "galaxies", None) or []):
-            for cluster in (getattr(galaxy, "clusters", None) or []):
-                present.add(getattr(cluster, "tag_name", None))
-        missing = [t for t in expected_tags if t not in present]
+        missing = self._check_tags(event_id, expected_tags, response)
         if missing:
-            raise MISPValidationError(
+            raise MISPTagCheckError(
                 f"Event {event_id} was created as a draft ({event_url}) but MISP "
-                f"did not apply tag(s): {missing}. Update galaxies on the MISP "
-                f"server and check the API user has tagger rights."
+                f"did not apply tag(s) as galaxy clusters: {missing}. Update "
+                f"galaxies on the MISP server and check the API user has tagger "
+                f"rights, then fix the tags in MISP. Do not upload this event again.",
+                event_id=event_id, url=event_url, missing=missing,
             )
         
         return {
@@ -755,6 +788,28 @@ class MISPClient:
             "event_type": event_type,
             "url": event_url
         }
+    
+    def _check_tags(self, event_id: Any, expected: List[str], response: Any) -> List[str]:
+        """
+        Return expected tags missing from the created event.
+
+        Checks the add_event response first; if anything is missing there,
+        re-reads the event once (the response may not carry resolved galaxies).
+        Never retries and never raises for the re-read.
+        """
+        missing = missing_tags(expected, response)
+        if not missing:
+            return missing
+        logger.info("Tag check: re-reading event %s from MISP", event_id)
+        try:
+            stored = self.client.get_event(event_id, pythonify=True)
+        except Exception as e:
+            logger.warning(
+                "Tag check: could not re-read event",
+                extra={"event_id": event_id, "error": str(e)}
+            )
+            return missing
+        return missing_tags(expected, stored)
     
     def get_event(self, event_id: int) -> Optional[Dict[str, Any]]:
         """

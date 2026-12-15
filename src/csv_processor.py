@@ -201,6 +201,16 @@ class DDoSEventValidator:
         """
         errors = []
         
+        # Cells beyond the header (DictReader puts them under the None key) are
+        # never dropped silently; trailing empty cells from Excel are fine
+        extra_cells = [c.strip() for c in (row.get(None) or []) if c and c.strip()]
+        if extra_cells:
+            errors.append(
+                f"Row {row_number}: More cells than header columns "
+                f"(extra values: {', '.join(extra_cells)}). "
+                f"Add the missing column(s) to the header"
+            )
+        
         # Check required fields
         for field in self.REQUIRED_FIELDS:
             if field not in row or not row[field].strip():
@@ -348,6 +358,34 @@ class CSVProcessor:
     - Detailed error reporting
     """
     
+    # Header names that select the event type / techniques. Any other header
+    # that looks like one of these is rejected instead of being ignored.
+    TYPE_COLUMNS = ("event_type", "techniques")
+    
+    def _normalize_header(self, fieldnames: List[str]) -> List[str]:
+        """
+        Normalise header names (trimmed, lower case) and reject look-alikes.
+        
+        Raises:
+            CSVValidationError: For a header that resembles event_type or
+                techniques but is not exactly one of them, or a duplicate of one
+        """
+        normalized = [(name or "").strip().lower() for name in fieldnames]
+        for original, name in zip(fieldnames, normalized):
+            if ("type" in name or "technique" in name) and name not in self.TYPE_COLUMNS:
+                raise CSVValidationError(
+                    f"CSV column '{original}' is not recognised. Use 'event_type' "
+                    f"for the event type and 'techniques' for techniques"
+                )
+        for column in self.TYPE_COLUMNS:
+            if normalized.count(column) > 1:
+                raise CSVValidationError(f"CSV has more than one '{column}' column")
+        known = set(DDoSEventValidator.REQUIRED_FIELDS + DDoSEventValidator.OPTIONAL_FIELDS)
+        unknown = [o for o, n in zip(fieldnames, normalized) if n and n not in known]
+        if unknown:
+            logger.warning("Ignoring unknown CSV column(s): %s", ", ".join(unknown))
+        return normalized
+    
     def __init__(self, max_file_size_mb: int = 10):
         """
         Initialize CSV processor.
@@ -458,11 +496,13 @@ class CSVProcessor:
                 
                 # Create reader from clean content
                 from io import StringIO
-                reader = csv.DictReader(StringIO(content))
+                # restval="": short rows get empty cells (reported as missing fields)
+                reader = csv.DictReader(StringIO(content), restval="")
                 
                 # Validate header
                 if not reader.fieldnames:
                     raise CSVValidationError("CSV file has no headers")
+                reader.fieldnames = self._normalize_header(reader.fieldnames)
                 
                 # Check for required columns in header
                 missing_required = set(self.validator.REQUIRED_FIELDS) - set(reader.fieldnames)

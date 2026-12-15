@@ -28,7 +28,7 @@
 #
 # EXAMPLE ROWS (remove these lines before uploading):
 # 2026-03-02,Artex Port Scanning Campaign,artex,scanning,green,192.0.2.10;192.0.2.11,,,Wide port sweep. Related domain: scanner.example.net,,,,,,,,,,,,
-# 2026-03-04,Artex Multi-Stage Intrusion,artex,T1595;T1190;T1110,amber,198.51.100.5,10.0.0.1,443,"Scan, exploit and brute force from one source",,,t13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb,,,,,,,,,
+# 2026-03-04,Artex Multi-Stage Intrusion,artex,T1595;T1190;T1110,amber,198.51.100.5,192.0.2.1,443,"Scan, exploit and brute force from one source",,,t13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb,,,,,,,,,
 #
 # CSV COLUMNS:
 # date*,event_name*,event_type,techniques,tlp,attacker_ips*,destination_ips,destination_ports,annotation_text*,ja3,ja3s,ja4,ja4s,jarm,hassh,hasshserver,ja4h,ja4x,ja4t,ja4ts,ja4ssh
