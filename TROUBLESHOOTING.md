@@ -88,7 +88,7 @@ MISP_VERIFY_SSL=false
 1. ✅ Is Tailscale connected? (if using Tailscale)
 2. ✅ Can you ping the MISP server?
    ```powershell
-   Test-NetConnection server1.tailaa85d9.ts.net -Port 443
+   Test-NetConnection your-misp-instance.example.com -Port 443
    ```
 3. ✅ Is the MISP URL correct in `.env`?
 4. ✅ Is the API key valid?
@@ -188,6 +188,28 @@ pip list | Select-String "click|pymisp|rich"
 
 **Testing dependencies** (included in requirements.txt):
 - pytest, pytest-cov, pytest-mock, responses
+
+---
+
+## CSV Errors for Event Types
+
+### Issue: "Unknown event type" or "Techniques are only allowed for Artex events"
+
+`event_type` must be `ddos` or `artex` (case-insensitive; blank means DDoS). The `techniques` column is for Artex rows only and accepts `scanning`, `exploitation`, `brute-force` or `T1595`, `T1190`, `T1110`, separated by `;`. Errors name the CSV row. Validate before uploading:
+
+```powershell
+python main.py bulk your_events.csv --dry-run
+```
+
+A copied template with no rows of your own gives "No valid events": the examples in templates are commented out on purpose.
+
+### Issue: Upload error says a tag is missing (event already created)
+
+After upload the tool checks that MISP attached the type tag (`misp-galaxy:tool="ARTEX"` or the T1498 tag) and every technique tag. If one is missing the event **already exists as a draft** (the error gives its URL). Update the galaxies on the MISP server and check the API user has tagger rights, then fix the tags on that event or delete it.
+
+## Update Check
+
+The tool prints `Update available: N new commit(s) on main ...` when your copy is behind GitHub. It never pulls by itself; run `git pull` in the tool folder. If you see no notice it is up to date, or the check was skipped (no git, offline, not a git checkout). Set `MISP_CHECK_UPDATES=false` in `.env` to disable it.
 
 ---
 

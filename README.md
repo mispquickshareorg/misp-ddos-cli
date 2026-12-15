@@ -3,17 +3,18 @@
 [![Python Version](https://img.shields.io/badge/python-3.8%2B-blue)](https://www.python.org/downloads/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-A production-ready command-line tool for creating and managing DDoS events in MISP, strictly following the **Streamlined MISP DDoS Playbook** for shared MISP instances.
+A production-ready command-line tool for creating and managing **DDoS** and **Artex** events in MISP, following the **Streamlined MISP DDoS Playbook** for shared MISP instances.
 
 ## 🎯 Purpose
 
-This tool enables SOC analysts to efficiently create DDoS events in MISP with proper structure and tagging, ensuring consistency across multiple organizations sharing a MISP instance. It supports both **interactive manual entry** and **bulk CSV uploads** while enforcing security best practices and comprehensive validation.
+This tool enables SOC analysts to efficiently create DDoS and Artex events in MISP with proper structure and tagging, ensuring consistency across multiple organizations sharing a MISP instance. It supports both **interactive manual entry** and **bulk CSV uploads** while enforcing security best practices and comprehensive validation.
 
 ## ✨ Features
 
 ### Core Functionality
 - ✅ **Interactive Mode** - Guided prompts for manual event creation
-- ✅ **Bulk Upload** - Process multiple events from CSV files
+- ✅ **Bulk Upload** - Process multiple events from CSV files (DDoS and Artex, mixed files allowed)
+- ✅ **Update Check** - Tells you at startup when a newer version is available (never updates by itself)
 - ✅ **Export Events** - Export all MISP events to JSON for SIEM ingestion
 - ✅ **TLS Fingerprinting** - Support for JA3, JA4, JARM, HASSH and more
 - ✅ **Playbook Compliance** - Automatic enforcement of MISP DDoS Playbook standards
@@ -33,10 +34,29 @@ This tool enables SOC analysts to efficiently create DDoS events in MISP with pr
 Automatically applies standardized tags and structure:
 - **TLP Tag** (user-selected): `tlp:clear`, `tlp:green`, `tlp:amber`, or `tlp:red`
 - **Workflow Tag** (automatic): `workflow:state="draft"` - All events start as drafts for LLM review
-- **MITRE ATT&CK Galaxy** (automatic): `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"`
+- **Event-type galaxy tag** (automatic, depends on the event type, see [Event Types](#event-types))
 - **Structured Objects**: `ip-port` object with `ip-src` attributes for attackers and optional `ip-dst` for destinations, `annotation` for detailed information
 - **TLS Fingerprints** (optional): JA3, JA3S, JA4 family, JARM, HASSH for encrypted traffic analysis
 - **Streamlined Data**: Focus on attacker IPs (threat intelligence sharing), with optional destination IPs and annotation objects for context
+
+### Event Types
+
+Every event is either **DDoS** or **Artex**. The type decides which galaxy tags the event gets. Everything else (TLP, `workflow:state="draft"`, `ip-port` object, annotation, TLS fingerprints) is identical.
+
+| | DDoS (default) | Artex |
+|---|---|---|
+| Fixed tag | `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"` | `misp-galaxy:tool="ARTEX"` |
+| Techniques | Not allowed | Optional, 0 to 3 |
+
+Artex techniques (CSV: semicolon-separated; the key or the T-ID both work, case-insensitive):
+
+| Key | Also accepted | Tag added |
+|---|---|---|
+| `scanning` | `T1595` | `misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"` |
+| `exploitation` | `T1190` | `misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"` |
+| `brute-force` | `T1110` | `misp-galaxy:mitre-attack-pattern="Brute Force - T1110"` |
+
+Techniques are optional: if you only have an IP list and do not know what each IP did, leave them out. After upload the tool checks that MISP really attached every expected tag. If one is missing (for example the server's galaxies are out of date, or the API user cannot tag), the event still exists as a draft and the tool reports an error naming the missing tags and the event URL.
 
 **Note**: The workflow state is automatically set to "draft" for all new events. An LLM agent will review events and update the state to "complete" or "rejected" as part of the automated review workflow.
 
@@ -53,7 +73,7 @@ Automatically applies standardized tags and structure:
 
 **Windows PowerShell:**
 ```powershell
-git clone https://github.com/PabloPenguin/misp-ddos-cli.git
+git clone https://github.com/mispquickshareorg/misp-ddos-cli.git
 cd misp-ddos-cli
 .\setup.ps1
 ```
@@ -74,7 +94,7 @@ The `setup.ps1` script will:
 
 **Linux/macOS:**
 ```bash
-git clone https://github.com/PabloPenguin/misp-ddos-cli.git
+git clone https://github.com/mispquickshareorg/misp-ddos-cli.git
 cd misp-ddos-cli
 python3 -m venv venv
 source venv/bin/activate
@@ -94,7 +114,7 @@ python main.py test-connection  # Will prompt for credentials
 #### 1. Clone the Repository
 
 ```bash
-git clone https://github.com/PabloPenguin/misp-ddos-cli.git
+git clone https://github.com/mispquickshareorg/misp-ddos-cli.git
 cd misp-ddos-cli
 ```
 
@@ -135,13 +155,16 @@ nano .env     # Linux/macOS
 
 ```ini
 # MISP Instance Configuration
-MISP_URL=https://your-misp-instance.com
+MISP_URL=https://your-misp-instance.example.com
 MISP_API_KEY=your_api_key_here
 
 # Security Settings
 MISP_VERIFY_SSL=false  # Set to true for production with valid certs
 MISP_TIMEOUT=30
 MISP_MAX_RETRIES=3
+
+# Check GitHub for a newer version at startup (notice only, never pulls)
+MISP_CHECK_UPDATES=true
 
 # Optional: Logging
 LOG_LEVEL=INFO
@@ -246,8 +269,9 @@ python main.py interactive
 - Summary before submission
 - Rich terminal UI
 
-**Example Session:**
+**Example Session** (the first prompt is the event type; for Artex a techniques prompt appears after TLP, press Enter to skip):
 ```
+Event type 1) DDoS  2) Artex [1]: 1
 Event name: DDoS Attack from Botnet Infrastructure
 Event date [2024-01-15]: 2024-01-15
 Annotation text: Large-scale volumetric attack from known botnet infrastructure with sustained traffic
@@ -276,9 +300,21 @@ python main.py bulk events.csv --dry-run
 # Skip invalid rows instead of failing
 python main.py bulk events.csv --skip-invalid
 
-# Stop on first error
-python main.py bulk events.csv --no-continue-on-error
 ```
+
+**Try the samples first.** Files in `templates/` named `sample_*.csv` are complete, valid examples (documentation IPs only). Check them, then upload:
+
+```bash
+# Artex only
+python main.py bulk templates/sample_artex_events.csv --dry-run
+python main.py bulk templates/sample_artex_events.csv
+
+# DDoS and Artex in one file
+python main.py bulk templates/sample_mixed_events.csv --dry-run
+python main.py bulk templates/sample_mixed_events.csv
+```
+
+Uploads create real draft events on the MISP server in `.env`, so use a test instance for practice.
 
 ### Export Events to JSON
 
@@ -321,7 +357,12 @@ python main.py template
 
 #### CSV File Format
 
-Use the template at `templates/ddos_event_template.csv`:
+**Templates vs samples** (both in `templates/`):
+
+- `ddos_event_template.csv` and `artex_event_template.csv` are **templates**: instructions and example rows are commented out with `#`, and only the header line is live. Copy one, add your own rows. They are not meant to upload as-is (a template alone gives "No valid events").
+- `sample_artex_events.csv`, `sample_mixed_events.csv`, `sample_events.csv` and `bulk_test_50_events.csv` are **samples**: ready-to-run files that pass `--dry-run`. `sample_events.csv` and `bulk_test_50_events.csv` are old-format DDoS files (no `event_type` column) and prove that old CSVs still work.
+
+`python main.py template` prints the full field help.
 
 **Required Columns:**
 - `date` - Event date (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)
@@ -330,6 +371,8 @@ Use the template at `templates/ddos_event_template.csv`:
 - `annotation_text` - Detailed annotation text about the attack
 
 **Optional Columns:**
+- `event_type` - `ddos` or `artex` (case-insensitive). Blank or column missing = `ddos`
+- `techniques` - Semicolon-separated Artex techniques: `scanning`, `exploitation`, `brute-force` or `T1595`, `T1190`, `T1110`. **Artex rows only**; a DDoS row with techniques is rejected
 - `tlp` - TLP level: `clear`, `green`, `amber`, `red` (default: green)
 - `destination_ips` - Semicolon-separated destination IPs being targeted (usually not shared)
 - `destination_ports` - Semicolon-separated destination ports (usually not shared)
@@ -339,12 +382,28 @@ Use the template at `templates/ddos_event_template.csv`:
 - `jarm` - JARM server fingerprints (62-char hex)
 - `hassh`, `hasshserver` - SSH fingerprints (32-char MD5)
 
-**Example CSV:**
+Notes: UTF-8 files saved by Excel (with a BOM) are accepted. Unknown event types, unknown techniques, or techniques on a DDoS row are reported with the row number. Domains and file hashes have no field of their own; put them in `annotation_text`.
+
+**Example CSV** (a DDoS row without a type, a DDoS row with explicit type, and Artex rows):
 ```csv
-date,event_name,tlp,attacker_ips,destination_ips,destination_ports,annotation_text
-2024-01-15,DDoS Botnet Campaign,green,203.0.113.10;203.0.113.11,,,Large-scale DDoS attack from botnet infrastructure with sustained volumetric traffic
-2024-01-16,DNS Amplification Attack,green,198.51.100.20,,,DNS amplification attack exploiting open resolvers with high amplification factor
+date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text
+2026-03-10,Volumetric UDP Flood,ddos,,green,203.0.113.60;203.0.113.61,,,UDP flood sustained for 40 minutes
+2026-03-11,HTTP Flood on Login API,,,amber,198.51.100.80,10.0.1.5,443,Blank event_type means DDoS
+2026-03-03,Artex Port Scanning Campaign,artex,scanning,green,198.51.100.20,,,Wide port sweep across the perimeter
+2026-03-04,Artex Multi-Stage Attempt,artex,scanning;exploitation;brute-force,amber,203.0.113.30,,,Scan then exploit then credential guessing
+2026-03-05,Artex Exploit Attempt,Artex,T1190; T1110,amber,192.0.2.44,,,Exploit and password guessing using T-IDs
 ```
+(Wrap annotation text containing commas in double quotes.)
+
+### Update Check
+
+At startup the tool runs `git fetch` in its own folder and compares with `origin/main`. If you are behind it prints:
+
+```
+Update available: N new commit(s) on main. Run 'git pull' in <dir> to update.
+```
+
+and carries on. It **never pulls or changes any file itself**; you decide when to run `git pull`. If git is missing, the folder is not a git checkout, you are offline, or the check times out, it is skipped quietly. To turn it off (offline or CI use), set `MISP_CHECK_UPDATES=false` in `.env`.
 
 ### Advanced Options
 
@@ -382,15 +441,20 @@ misp-ddos-cli/
 │   ├── csv_processor.py     # CSV validation and processing
 │   ├── cli_interactive.py   # Interactive CLI interface
 │   ├── cli_bulk.py          # Bulk upload CLI interface
+│   ├── update_check.py      # Startup update notice (check only, never pulls)
 │   └── config.py            # Configuration management
 ├── tests/
 │   ├── __init__.py
 │   └── test_misp_cli.py     # Comprehensive test suite
 ├── templates/
-│   └── ddos_event_template.csv  # CSV template for bulk uploads
+│   ├── ddos_event_template.csv   # Template: DDoS (header live, examples commented)
+│   ├── artex_event_template.csv  # Template: Artex (header live, examples commented)
+│   ├── sample_artex_events.csv   # Sample: Artex rows, ready to upload
+│   ├── sample_mixed_events.csv   # Sample: DDoS and Artex in one file
+│   ├── sample_events.csv         # Sample: old-format DDoS file
+│   └── bulk_test_50_events.csv   # Sample: 50 DDoS rows
 ├── main.py                  # CLI entry point
 ├── requirements.txt         # Python dependencies
-├── requirements-lock.txt    # Locked dependency versions
 ├── .env.example            # Example environment configuration
 ├── .gitignore              # Git ignore rules
 └── README.md               # This file
@@ -417,7 +481,7 @@ pytest tests/test_misp_cli.py::TestMISPClient -v
 **Test Coverage:**
 - ✅ Security validation (SQL injection, path traversal)
 - ✅ Input validation (IPs, ports, dates, TLP levels)
-- ✅ CSV processing (valid/invalid data, edge cases)
+- ✅ CSV processing (valid/invalid data, edge cases, event types and techniques)
 - ✅ MISP client operations (connection, event creation)
 - ✅ Configuration loading and validation
 - ✅ Error handling and retries
@@ -462,6 +526,7 @@ pytest tests/test_misp_cli.py::TestMISPClient -v
 2. Check for extra spaces or special characters
 3. Ensure semicolons (`;`) are used to separate multiple IPs
 4. Validate date format: `YYYY-MM-DD` or `YYYY-MM-DD HH:MM:SS`
+5. Check `event_type` is `ddos` or `artex`, and that `techniques` are only on Artex rows (`scanning`, `exploitation`, `brute-force`, or `T1595`, `T1190`, `T1110`)
 
 ### Import Errors
 
@@ -530,7 +595,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## 📞 Support
 
 For issues and questions:
-- **GitHub Issues**: https://github.com/PabloPenguin/misp-ddos-cli/issues
+- **GitHub Issues**: https://github.com/mispquickshareorg/misp-ddos-cli/issues
 - **Documentation**: See [USAGE.md](USAGE.md) for detailed examples
 - **MISP Project**: https://www.misp-project.org/documentation/
 
