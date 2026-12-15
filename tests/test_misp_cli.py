@@ -24,13 +24,32 @@ from click.testing import CliRunner
 
 from src.misp_client import (
     MISPClient, MISPValidationError, MISPConnectionError, MISPClientError,
-    retry_with_backoff,
+    retry_with_backoff, normalize_event_type, normalize_techniques,
+    EVENT_TYPES, TECHNIQUE_ALIASES,
 )
 from src.csv_processor import CSVProcessor, DDoSEventValidator, CSVValidationError
 from src.config import Config, ConfigurationError, setup_logging
 from src.update_check import check_for_update, UpdateStatus
 from src.cli_interactive import InteractiveCLI
 from src.cli_bulk import BulkUploadCLI
+
+
+def _echo_add_event(client, event_id=100, uuid="uuid-100"):
+    """Stub client.client.add_event to echo back the submitted event's tags.
+
+    The response carries the same tags as the event passed in and no galaxies,
+    mimicking a MISP server that applied every tag.
+    """
+    def _add_event(event, **kwargs):
+        resp = MagicMock()
+        resp.id = event_id
+        resp.uuid = uuid
+        resp.tags = event.tags
+        resp.galaxies = []
+        return resp
+
+    client.client.add_event = MagicMock(side_effect=_add_event)
+    return client.client.add_event
 
 
 class TestMISPClient:
@@ -445,10 +464,7 @@ class TestTLSFingerprints:
         """JA3 fingerprints must be added as MISP objects, not flat attributes."""
         client = self._make_client()
         # Mock add_event to capture the event being submitted
-        mock_response = MagicMock()
-        mock_response.id = 1
-        mock_response.uuid = "test-uuid"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=1, uuid="test-uuid")
 
         client.create_ddos_event(
             event_name="JA3 Test",
@@ -471,10 +487,7 @@ class TestTLSFingerprints:
     def test_ja4_added_as_object(self):
         """JA4 fingerprints must be added as ja4-plus MISP objects with ja4-type."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 2
-        mock_response.uuid = "test-uuid-2"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=2, uuid="test-uuid-2")
 
         client.create_ddos_event(
             event_name="JA4 Test",
@@ -506,10 +519,7 @@ class TestTLSFingerprints:
     def test_jarm_added_as_attribute(self):
         """JARM fingerprints must remain as flat event attributes."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 3
-        mock_response.uuid = "test-uuid-3"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=3, uuid="test-uuid-3")
 
         jarm_value = "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
         client.create_ddos_event(
@@ -534,10 +544,7 @@ class TestTLSFingerprints:
     def test_mixed_fingerprints(self):
         """JA3 and JARM in the same event: JA3 as object, JARM as attribute."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 4
-        mock_response.uuid = "test-uuid-4"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=4, uuid="test-uuid-4")
 
         jarm_value = "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
         client.create_ddos_event(
@@ -562,10 +569,7 @@ class TestTLSFingerprints:
     def test_multiple_ja3_values_create_multiple_objects(self):
         """Each JA3 fingerprint value gets its own MISP object."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 5
-        mock_response.uuid = "test-uuid-5"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=5, uuid="test-uuid-5")
 
         client.create_ddos_event(
             event_name="Multi JA3",
@@ -637,6 +641,159 @@ class TestTLSFingerprints:
 
 
 # ===========================================================================
+# Event types (ddos / artex), technique tags and post-upload tag check
+# ===========================================================================
+
+ARTEX_TAG = 'misp-galaxy:tool="ARTEX"'
+T1498_TAG = 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"'
+T1595_TAG = 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"'
+T1190_TAG = 'misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"'
+T1110_TAG = 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"'
+
+
+class TestEventTypes:
+    """Event-type table, technique normalisation and create_event tagging."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def _create(self, client, **kwargs):
+        return client.create_event(
+            event_name="E", event_date="2024-06-01",
+            attacker_ips=["192.0.2.1"], annotation_text="Note", **kwargs
+        )
+
+    def _submitted_tags(self, client):
+        event = client.client.add_event.call_args[0][0]
+        return [t.name for t in event.tags]
+
+    def test_event_type_table(self):
+        assert set(EVENT_TYPES) == {"ddos", "artex"}
+        assert EVENT_TYPES["ddos"]["fixed_tags"] == [T1498_TAG]
+        assert EVENT_TYPES["ddos"]["techniques"] == {}
+        assert EVENT_TYPES["artex"]["fixed_tags"] == [ARTEX_TAG]
+        assert EVENT_TYPES["artex"]["techniques"] == {
+            "scanning": T1595_TAG,
+            "exploitation": T1190_TAG,
+            "brute-force": T1110_TAG,
+        }
+        assert TECHNIQUE_ALIASES == {
+            "t1595": "scanning", "t1190": "exploitation", "t1110": "brute-force",
+        }
+
+    def test_normalize_event_type(self):
+        assert normalize_event_type(None) == "ddos"
+        assert normalize_event_type("") == "ddos"
+        assert normalize_event_type("  ") == "ddos"
+        assert normalize_event_type(" Artex ") == "artex"
+        assert normalize_event_type("ARTEX") == "artex"
+        with pytest.raises(MISPValidationError, match="Unknown event type 'artx'"):
+            normalize_event_type("artx")
+
+    def test_normalize_techniques_keys_aliases_dedupe(self):
+        result = normalize_techniques(
+            "artex", [" Scanning ", "", "T1595", "exploitation"]
+        )
+        assert result == ["scanning", "exploitation"]
+
+    def test_normalize_techniques_none_is_empty(self):
+        assert normalize_techniques("artex", None) == []
+        assert normalize_techniques("ddos", None) == []
+
+    def test_normalize_techniques_rejects_unknown(self):
+        with pytest.raises(MISPValidationError, match="recon"):
+            normalize_techniques("artex", ["recon"])
+
+    def test_techniques_on_ddos_rejected(self):
+        with pytest.raises(
+            MISPValidationError, match="Techniques are only allowed for Artex events"
+        ):
+            normalize_techniques("ddos", ["scanning"])
+        client = self._make_client()
+        with pytest.raises(MISPValidationError):
+            self._create(client, event_type="ddos", techniques=["scanning"])
+
+    def test_artex_event_tags(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        result = self._create(
+            client, event_type="artex", techniques=["scanning", "T1110"], tlp="amber"
+        )
+        tags = self._submitted_tags(client)
+        assert ARTEX_TAG in tags
+        assert T1595_TAG in tags
+        assert T1110_TAG in tags
+        assert T1190_TAG not in tags
+        assert "tlp:amber" in tags
+        assert 'workflow:state="draft"' in tags
+        assert not any("T1498" in t for t in tags)
+        assert result["event_type"] == "artex"
+
+    def test_artex_without_techniques(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        self._create(client, event_type="artex")
+        tags = self._submitted_tags(client)
+        assert ARTEX_TAG in tags
+        assert not any("mitre-attack-pattern" in t for t in tags)
+
+    def test_ddos_wrapper_unchanged(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        result = client.create_ddos_event(
+            event_name="E", event_date="2024-06-01",
+            attacker_ips=["192.0.2.1"], annotation_text="Note",
+        )
+        tags = self._submitted_tags(client)
+        assert T1498_TAG in tags
+        assert ARTEX_TAG not in tags
+        assert result["event_type"] == "ddos"
+        assert result["success"] is True
+
+    def test_objects_same_for_artex(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        self._create(client, event_type="artex", destination_ips=["198.51.100.5"],
+                     destination_ports=[443])
+        event = client.client.add_event.call_args[0][0]
+        names = [o.name for o in event.objects]
+        assert "ip-port" in names
+        assert "annotation" in names
+        ip_port = [o for o in event.objects if o.name == "ip-port"][0]
+        assert any(a.value == "192.0.2.1" for a in ip_port.attributes)
+
+    def test_missing_type_tag_after_upload_raises(self):
+        client = self._make_client()
+        resp = MagicMock()
+        resp.id = 100
+        resp.uuid = "uuid-100"
+        resp.tags = []
+        resp.galaxies = []
+        client.client.add_event = MagicMock(return_value=resp)
+        with pytest.raises(MISPValidationError) as exc:
+            self._create(client, event_type="artex")
+        message = str(exc.value)
+        assert "100" in message
+        assert "/events/view/100" in message
+        assert ARTEX_TAG in message
+        assert "galaxies" in message
+        assert client.client.add_event.call_count == 1
+
+    def test_tag_found_via_galaxies_passes(self):
+        client = self._make_client()
+        resp = MagicMock()
+        resp.id = 100
+        resp.uuid = "uuid-100"
+        resp.tags = []
+        resp.galaxies = [Mock(clusters=[Mock(tag_name=ARTEX_TAG)])]
+        client.client.add_event = MagicMock(return_value=resp)
+        result = self._create(client, event_type="artex")
+        assert result["success"] is True
+        assert result["event_id"] == 100
+
+
+# ===========================================================================
 # MISPClient — create_ddos_event success paths & edge cases
 # ===========================================================================
 
@@ -648,11 +805,7 @@ class TestMISPClientCreateEvent:
             return MISPClient(url="https://misp.example.com", api_key="test_key")
 
     def _mock_add_event(self, client):
-        resp = MagicMock()
-        resp.id = 100
-        resp.uuid = "uuid-100"
-        client.client.add_event = MagicMock(return_value=resp)
-        return resp
+        return _echo_add_event(client)
 
     # --- success path -------------------------------------------------------
 
@@ -992,8 +1145,7 @@ class TestTLSObjectDetails:
             return MISPClient(url="https://misp.example.com", api_key="test_key")
 
     def _submit_event(self, client, fp_dict):
-        resp = MagicMock(); resp.id = 1; resp.uuid = "u"
-        client.client.add_event = MagicMock(return_value=resp)
+        _echo_add_event(client, event_id=1, uuid="u")
         client.create_ddos_event(
             event_name="T", event_date="2024-01-01",
             attacker_ips=["10.0.0.1"], annotation_text="T",
@@ -1499,8 +1651,7 @@ class TestInteractiveCLI:
     def test_run_success(self):
         """Interactive run succeeds with mocked prompts."""
         client = self._make_client()
-        resp = MagicMock(); resp.id = 99; resp.uuid = "u-99"
-        client.client.add_event = MagicMock(return_value=resp)
+        _echo_add_event(client, event_id=99, uuid="u-99")
 
         cli = InteractiveCLI(client)
 
@@ -1615,8 +1766,7 @@ class TestBulkUploadCLI:
 
     def test_upload_events_all_succeed(self):
         client = self._make_client()
-        resp = MagicMock(); resp.id = 10; resp.uuid = "u-10"
-        client.client.add_event = MagicMock(return_value=resp)
+        _echo_add_event(client, event_id=10, uuid="u-10")
 
         bulk = BulkUploadCLI(client)
         events = [
@@ -1631,10 +1781,16 @@ class TestBulkUploadCLI:
 
     def test_upload_events_partial_failure(self):
         client = self._make_client()
-        resp = MagicMock(); resp.id = 10; resp.uuid = "u-10"
-        client.client.add_event = MagicMock(
-            side_effect=[resp, MISPConnectionError("fail"), resp]
-        )
+        echo = _echo_add_event(client, event_id=10, uuid="u-10").side_effect
+        outcomes = iter([None, MISPConnectionError("fail"), None])
+
+        def add_event(event, **kwargs):
+            outcome = next(outcomes)
+            if outcome is not None:
+                raise outcome
+            return echo(event, **kwargs)
+
+        client.client.add_event = MagicMock(side_effect=add_event)
 
         bulk = BulkUploadCLI(client)
         events = [

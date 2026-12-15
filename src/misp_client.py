@@ -8,7 +8,7 @@ Implements retry logic, comprehensive error handling, and secure communication.
 import logging
 import time
 from functools import wraps
-from typing import Any, Dict, List, Optional, Tuple, Callable
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Callable
 from pathlib import Path
 
 import requests
@@ -34,6 +34,83 @@ class MISPConnectionError(MISPClientError):
 class MISPValidationError(MISPClientError):
     """Raised when data validation fails."""
     pass
+
+
+# Event types supported by create_event. Each entry lists the galaxy tags every
+# event of that type carries and the optional technique tags (canonical key -> tag).
+EVENT_TYPES: Dict[str, Dict[str, Any]] = {
+    "ddos": {
+        "label": "DDoS",
+        "fixed_tags": [
+            'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"',
+        ],
+        "techniques": {},
+    },
+    "artex": {
+        "label": "Artex",
+        "fixed_tags": ['misp-galaxy:tool="ARTEX"'],
+        "techniques": {
+            "scanning": 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"',
+            "exploitation": (
+                'misp-galaxy:mitre-attack-pattern='
+                '"Exploit Public-Facing Application - T1190"'
+            ),
+            "brute-force": 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"',
+        },
+    },
+}
+
+# MITRE technique IDs accepted as aliases for the canonical technique keys
+TECHNIQUE_ALIASES: Dict[str, str] = {
+    "t1595": "scanning",
+    "t1190": "exploitation",
+    "t1110": "brute-force",
+}
+
+
+def normalize_event_type(value: Optional[str]) -> str:
+    """Return the canonical event type; blank or None means ``ddos``."""
+    cleaned = (value or "").strip().lower()
+    if not cleaned:
+        return "ddos"
+    if cleaned not in EVENT_TYPES:
+        raise MISPValidationError(
+            f"Unknown event type '{value.strip()}'. "
+            f"Must be one of: {', '.join(EVENT_TYPES)}"
+        )
+    return cleaned
+
+
+def normalize_techniques(
+    event_type: str, techniques: Optional[Iterable[str]]
+) -> List[str]:
+    """
+    Return canonical technique keys for an event type.
+
+    Accepts keys or T-IDs, case-insensitive and trimmed; empty entries are
+    ignored and duplicates collapsed, keeping first-seen order.
+    """
+    pieces = [str(t).strip().lower() for t in (techniques or [])]
+    pieces = [p for p in pieces if p]
+    if not pieces:
+        return []
+
+    valid = EVENT_TYPES[event_type]["techniques"]
+    if not valid:
+        raise MISPValidationError("Techniques are only allowed for Artex events")
+
+    result: List[str] = []
+    for piece in pieces:
+        key = TECHNIQUE_ALIASES.get(piece, piece)
+        if key not in valid:
+            aliases = ", ".join(a.upper() for a in TECHNIQUE_ALIASES)
+            raise MISPValidationError(
+                f"Unknown technique '{piece}'. "
+                f"Must be one of: {', '.join(valid)} ({aliases})"
+            )
+        if key not in result:
+            result.append(key)
+    return result
 
 
 def retry_with_backoff(
@@ -363,7 +440,6 @@ class MISPClient:
         # Unknown type - allow any non-empty alphanumeric string
         return bool(re.match(r'^[a-zA-Z0-9_\-:]+$', fingerprint_value))
     
-    @retry_with_backoff(max_attempts=3)
     def create_ddos_event(
         self,
         event_name: str,
@@ -375,13 +451,40 @@ class MISPClient:
         tlp: str = "green",
         tls_fingerprints: Optional[Dict[str, List[str]]] = None
     ) -> Dict[str, Any]:
+        """Create a DDoS event (see create_event for arguments and return value)."""
+        return self.create_event(
+            event_name=event_name,
+            event_date=event_date,
+            attacker_ips=attacker_ips,
+            destination_ips=destination_ips,
+            destination_ports=destination_ports,
+            annotation_text=annotation_text,
+            tlp=tlp,
+            tls_fingerprints=tls_fingerprints,
+            event_type="ddos",
+        )
+
+    @retry_with_backoff(max_attempts=3)
+    def create_event(
+        self,
+        event_name: str,
+        event_date: str,
+        attacker_ips: List[str],
+        destination_ips: Optional[List[str]] = None,
+        destination_ports: Optional[List[int]] = None,
+        annotation_text: str = "",
+        tlp: str = "green",
+        tls_fingerprints: Optional[Dict[str, List[str]]] = None,
+        event_type: str = "ddos",
+        techniques: Optional[List[str]] = None
+    ) -> Dict[str, Any]:
         """
-        Create a DDoS event in MISP following the Streamlined DDoS Playbook.
+        Create an event in MISP following the Streamlined DDoS Playbook.
         
         Args:
-            event_name: Name/title of the DDoS event
+            event_name: Name/title of the event
             event_date: Date of the event (YYYY-MM-DD or YYYY-MM-DD HH:MM:SS)
-            attacker_ips: List of attacker/source IP addresses launching the attack
+            attacker_ips: List of attacker/source IP addresses
             destination_ips: Optional list of destination IP addresses being targeted
             destination_ports: Optional list of destination ports
             annotation_text: Annotation text with detailed information about the attack
@@ -389,23 +492,28 @@ class MISPClient:
             tls_fingerprints: Optional dict of TLS fingerprints {type: [values]}
                               Supported types: ja3, ja3s, ja4, ja4s, ja4h, ja4x, ja4t,
                               ja4ts, ja4ssh, jarm, hassh, hasshserver
+            event_type: "ddos" (default) or "artex"
+            techniques: Optional technique keys or T-IDs (Artex events only):
+                        scanning/T1595, exploitation/T1190, brute-force/T1110
         
         Returns:
-            Dictionary containing the created event details
+            Dictionary containing the created event details (including event_type)
         
         Raises:
-            MISPValidationError: If input validation fails
+            MISPValidationError: If input validation fails, or MISP did not apply
+                the event type's tags after upload
             MISPConnectionError: If event creation fails
         
         Note:
             Events are automatically tagged with:
             - tlp:{level} (user's choice)
             - workflow:state="draft" (LLM will review and update)
-            - MITRE ATT&CK T1498 galaxy cluster (Network Denial of Service)
+            - the event type's fixed galaxy tag (T1498 for ddos, ARTEX for artex)
+            - one galaxy tag per selected technique (Artex only)
         
         Examples:
             >>> client = MISPClient(url, api_key)
-            >>> event = client.create_ddos_event(
+            >>> event = client.create_event(
             ...     event_name="DDoS Attack on Web Server",
             ...     event_date="2024-01-15",
             ...     attacker_ips=["203.0.113.10", "203.0.113.11"],
@@ -414,8 +522,9 @@ class MISPClient:
         """
         start_time = time.time()
         logger.info(
-            "Creating DDoS event",
+            "Creating event",
             extra={
+                "event_type": event_type,
                 "event_name": event_name,
                 "event_date": event_date,
                 "attacker_count": len(attacker_ips)
@@ -423,6 +532,10 @@ class MISPClient:
         )
         
         # Input validation
+        event_type = normalize_event_type(event_type)
+        technique_keys = normalize_techniques(event_type, techniques)
+        type_config = EVENT_TYPES[event_type]
+        
         if not isinstance(event_name, str) or not event_name.strip():
             raise MISPValidationError("Event name must be a non-empty string")
         
@@ -485,9 +598,12 @@ class MISPClient:
             # Add TLP tag (user's choice - standard taxonomy)
             event.add_tag(f"tlp:{tlp_lower}")
             
-            # Add MITRE ATT&CK T1498 Galaxy Cluster (Network Denial of Service)
-            event.add_tag(self.MITRE_GALAXY_CLUSTER)
-            logger.debug("Added T1498 Network Denial of Service galaxy cluster")
+            # Add the event type's fixed galaxy tags, then technique tags
+            expected_tags = list(type_config["fixed_tags"])
+            expected_tags += [type_config["techniques"][k] for k in technique_keys]
+            for galaxy_tag in expected_tags:
+                event.add_tag(galaxy_tag)
+            logger.debug("Added galaxy tags", extra={"tags": expected_tags})
             
             # Add workflow tag (automatically set to "draft" - LLM will review and update later)
             event.add_tag(self.LOCAL_WORKFLOW_TAG)
@@ -580,21 +696,17 @@ class MISPClient:
             
             duration = time.time() - start_time
             logger.info(
-                "DDoS event created successfully",
+                "Event created successfully",
                 extra={
+                    "event_type": event_type,
                     "event_id": response.id,
                     "event_name": event_name,
                     "duration_seconds": duration
                 }
             )
             
-            return {
-                "success": True,
-                "event_id": response.id,
-                "event_uuid": response.uuid,
-                "event_name": event_name,
-                "url": f"{self.url}/events/view/{response.id}"
-            }
+            event_id = response.id
+            event_uuid = response.uuid
             
         except PyMISPError as e:
             logger.error(
@@ -619,6 +731,30 @@ class MISPClient:
                 exc_info=True
             )
             raise MISPClientError(f"Unexpected error: {str(e)}") from e
+        
+        # Tag check sits outside the try/except above so the validation error is
+        # neither re-wrapped as MISPClientError nor retried.
+        event_url = f"{self.url}/events/view/{event_id}"
+        present = {t.name for t in (getattr(response, "tags", None) or [])}
+        for galaxy in (getattr(response, "galaxies", None) or []):
+            for cluster in (getattr(galaxy, "clusters", None) or []):
+                present.add(getattr(cluster, "tag_name", None))
+        missing = [t for t in expected_tags if t not in present]
+        if missing:
+            raise MISPValidationError(
+                f"Event {event_id} was created as a draft ({event_url}) but MISP "
+                f"did not apply tag(s): {missing}. Update galaxies on the MISP "
+                f"server and check the API user has tagger rights."
+            )
+        
+        return {
+            "success": True,
+            "event_id": event_id,
+            "event_uuid": event_uuid,
+            "event_name": event_name,
+            "event_type": event_type,
+            "url": event_url
+        }
     
     def get_event(self, event_id: int) -> Optional[Dict[str, Any]]:
         """
