@@ -14,7 +14,7 @@ Get started in 5 minutes! ⚡
 ### Step 1: Clone the Repository
 
 ```powershell
-git clone https://github.com/PabloPenguin/misp-ddos-cli.git
+git clone https://github.com/mispquickshareorg/misp-ddos-cli.git
 cd misp-ddos-cli
 ```
 
@@ -38,7 +38,7 @@ cd misp-ddos-cli
 
 **Interactive prompts you'll see:**
 ```
-Enter MISP URL (e.g., https://server1.tailaa85d9.ts.net): [your MISP URL]
+Enter MISP URL (e.g., https://your-misp-instance.example.com): [your MISP URL]
 Enter MISP API Key: [your API key]
 Enable SSL certificate verification?
   [1] No  (for self-signed certificates)
@@ -176,8 +176,9 @@ python main.py --help
 python main.py interactive
 ```
 
-Follow the prompts:
+Follow the prompts. The first one asks for the event type (1 = DDoS, 2 = Artex). For Artex you are also offered optional techniques (scanning, exploitation, brute-force) after the TLP prompt:
 ```
+Event type 1) DDoS  2) Artex [1]: 1
 Event name: Test DDoS Event
 Event date [2024-10-26]: [press Enter]
 Annotation text: Testing MISP CLI tool with sample botnet attack data
@@ -196,7 +197,8 @@ Submit? [Y/n]: Y
 # View CSV template
 python main.py template
 
-# Create your CSV file (use templates/ddos_event_template.csv as reference)
+# Create your CSV file: copy templates/ddos_event_template.csv or
+# templates/artex_event_template.csv (header is live, examples are commented out)
 
 # Validate CSV (dry run)
 python main.py bulk your_events.csv --dry-run
@@ -204,6 +206,17 @@ python main.py bulk your_events.csv --dry-run
 # Upload events
 python main.py bulk your_events.csv
 ```
+
+Want to see it work first? Use the ready-made sample files (they create real draft events on the server in `.env`, so use a test instance):
+
+```powershell
+python main.py bulk templates/sample_artex_events.csv --dry-run
+python main.py bulk templates/sample_artex_events.csv
+python main.py bulk templates/sample_mixed_events.csv --dry-run
+python main.py bulk templates/sample_mixed_events.csv
+```
+
+**Event types:** DDoS events get the tag `misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"`. Artex events get `misp-galaxy:tool="ARTEX"` plus optional techniques (`scanning` / `T1595`, `exploitation` / `T1190`, `brute-force` / `T1110`). In a CSV use the optional `event_type` (`ddos` or `artex`, blank = DDoS) and `techniques` (semicolon-separated, Artex only) columns.
 
 ### 5. Export Events to JSON
 
@@ -229,6 +242,14 @@ Create `test_events.csv`:
 date,event_name,tlp,attacker_ips,destination_ips,destination_ports,annotation_text,ja3,ja4
 2024-10-26,Test Botnet Attack,green,203.0.113.10;203.0.113.11,,,Test DDoS attack from botnet with volumetric traffic,,
 2024-10-26,Encrypted C2 DDoS,green,198.51.100.20,,,Encrypted botnet traffic,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,t13d190900_9dc949149365_97f8aa674fd9
+```
+
+A mixed file with the two optional columns:
+
+```csv
+date,event_name,event_type,techniques,tlp,attacker_ips,destination_ips,destination_ports,annotation_text
+2024-10-26,Volumetric UDP Flood,ddos,,green,203.0.113.60,,,UDP flood against a public service
+2024-10-26,Port Scanning Campaign,artex,scanning;T1190,green,198.51.100.30,,,Wide port sweep and exploit probes
 ```
 
 **Note:** TLS fingerprint columns (ja3, ja3s, ja4, jarm, hassh, etc.) are optional. See `python main.py template` for all supported columns.
@@ -263,6 +284,10 @@ python main.py bulk events.csv --dry-run
 python main.py template
 ```
 
+## Update Check
+
+At startup the tool checks GitHub for a newer version and, if there is one, prints `Update available: N new commit(s) on main. Run 'git pull' in <dir> to update.` It never updates anything itself; run `git pull` when you want to. To switch the check off, set `MISP_CHECK_UPDATES=false` in `.env`.
+
 ## Troubleshooting
 
 ### Virtual Environment Not Activated
@@ -289,7 +314,7 @@ You should see `(venv)` in your prompt.
 
 3. Test network connectivity:
    ```powershell
-   ping server1.tailaa85d9.ts.net
+   ping your-misp-instance.example.com
    ```
 
 ### Import Errors
@@ -357,9 +382,9 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 ## Support
 
-- **GitHub Issues**: Report bugs or request features
+- **GitHub Issues**: https://github.com/mispquickshareorg/misp-ddos-cli/issues
 - **MISP Documentation**: https://www.misp-project.org/documentation/
 
 ---
 
-**Ready to streamline your DDoS event management! 🚀**
+**Ready to streamline your DDoS and Artex event management! 🚀**

@@ -8,7 +8,7 @@ Comprehensive tests covering:
 - MISP client operations
 - Error handling
 - CLI commands (interactive, bulk, export, template, test-connection)
-- Auto-update module
+- Update check module
 - Configuration edge cases
 - TLS fingerprint handling
 """
@@ -24,16 +24,36 @@ from click.testing import CliRunner
 
 from src.misp_client import (
     MISPClient, MISPValidationError, MISPConnectionError, MISPClientError,
-    retry_with_backoff,
+    retry_with_backoff, normalize_event_type, normalize_techniques,
+    EVENT_TYPES, TECHNIQUE_ALIASES,
 )
 from src.csv_processor import CSVProcessor, DDoSEventValidator, CSVValidationError
 from src.config import Config, ConfigurationError, setup_logging
-from src.auto_update import (
-    check_git_available, is_git_repository, check_for_updates,
-    pull_updates, auto_update,
-)
+from src.update_check import check_for_update, UpdateStatus
 from src.cli_interactive import InteractiveCLI
 from src.cli_bulk import BulkUploadCLI
+
+
+def _echo_add_event(client, event_id=100, uuid="uuid-100"):
+    """Stub client.client.add_event to echo back the submitted event's tags.
+
+    The response carries the same tags as the event passed in, and every
+    misp-galaxy: tag also as a resolved galaxy cluster, mimicking a MISP
+    server whose galaxies know every tag.
+    """
+    def _add_event(event, **kwargs):
+        resp = MagicMock()
+        resp.id = event_id
+        resp.uuid = uuid
+        resp.tags = event.tags
+        resp.galaxies = [Mock(clusters=[
+            Mock(tag_name=t.name) for t in event.tags
+            if t.name.startswith("misp-galaxy:")
+        ])]
+        return resp
+
+    client.client.add_event = MagicMock(side_effect=_add_event)
+    return client.client.add_event
 
 
 class TestMISPClient:
@@ -336,6 +356,66 @@ class TestCSVProcessor:
             self.processor.process_csv(str(test_file))
 
 
+class TestCsvEventTypeColumns:
+    """event_type / techniques columns in the CSV validator and processor."""
+
+    def setup_method(self):
+        self.validator = DDoSEventValidator()
+
+    def _row(self, **extra):
+        row = {"date": "2024-01-01", "event_name": "E",
+               "attacker_ips": "192.0.2.1", "annotation_text": "A"}
+        row.update(extra)
+        return row
+
+    def test_event_type_column_absent_defaults_ddos(self):
+        data = self.validator.validate_row(self._row(), 2)
+        assert data["event_type"] == "ddos"
+        assert data["techniques"] is None
+
+    def test_event_type_blank_defaults_ddos(self):
+        data = self.validator.validate_row(self._row(event_type="  ", techniques=""), 2)
+        assert data["event_type"] == "ddos"
+        assert data["techniques"] is None
+
+    def test_event_type_case_and_spaces(self):
+        data = self.validator.validate_row(self._row(event_type=" ARTEX "), 2)
+        assert data["event_type"] == "artex"
+
+    def test_unknown_event_type_row_error(self):
+        with pytest.raises(CSVValidationError) as exc:
+            self.validator.validate_row(self._row(event_type="artx"), 2)
+        assert "Row 2" in str(exc.value)
+        assert "artx" in str(exc.value)
+
+    def test_techniques_messy_cell(self):
+        data = self.validator.validate_row(
+            self._row(event_type="artex",
+                      techniques=" Scanning ; ;T1595;exploitation "), 2)
+        assert data["techniques"] == ["scanning", "exploitation"]
+
+    def test_techniques_on_ddos_row_error(self):
+        with pytest.raises(CSVValidationError) as exc:
+            self.validator.validate_row(self._row(techniques="scanning"), 4)
+        assert "Row 4" in str(exc.value)
+
+    def test_unknown_technique_row_error(self):
+        with pytest.raises(CSVValidationError) as exc:
+            self.validator.validate_row(
+                self._row(event_type="artex", techniques="nope"), 5)
+        assert "Row 5" in str(exc.value)
+
+    def test_utf8_bom_csv_reads(self, tmp_path):
+        f = tmp_path / "bom.csv"
+        f.write_text(
+            "\ufeffdate,event_name,attacker_ips,annotation_text,event_type\n"
+            "2024-01-01,E,192.0.2.1,Ann,artex\n",
+            encoding="utf-8")
+        result = CSVProcessor().process_csv(str(f))
+        assert len(result["valid_events"]) == 1
+        assert result["valid_events"][0]["event_type"] == "artex"
+
+
 class TestConfig:
     """Tests for Config class."""
     
@@ -378,6 +458,18 @@ class TestConfig:
         assert config.misp_url == "https://misp.example.com"
         assert config.misp_verify_ssl is False
         assert config.misp_timeout == 30
+
+    def test_check_updates_default_true(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+        monkeypatch.setenv("MISP_API_KEY", "valid_api_key_12345")
+        monkeypatch.delenv("MISP_CHECK_UPDATES", raising=False)
+        assert Config().check_updates is True
+
+    def test_check_updates_false(self, monkeypatch):
+        monkeypatch.setenv("MISP_URL", "https://misp.example.com")
+        monkeypatch.setenv("MISP_API_KEY", "valid_api_key_12345")
+        monkeypatch.setenv("MISP_CHECK_UPDATES", "false")
+        assert Config().check_updates is False
 
 
 class TestTLSFingerprints:
@@ -436,10 +528,7 @@ class TestTLSFingerprints:
         """JA3 fingerprints must be added as MISP objects, not flat attributes."""
         client = self._make_client()
         # Mock add_event to capture the event being submitted
-        mock_response = MagicMock()
-        mock_response.id = 1
-        mock_response.uuid = "test-uuid"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=1, uuid="test-uuid")
 
         client.create_ddos_event(
             event_name="JA3 Test",
@@ -462,10 +551,7 @@ class TestTLSFingerprints:
     def test_ja4_added_as_object(self):
         """JA4 fingerprints must be added as ja4-plus MISP objects with ja4-type."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 2
-        mock_response.uuid = "test-uuid-2"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=2, uuid="test-uuid-2")
 
         client.create_ddos_event(
             event_name="JA4 Test",
@@ -497,10 +583,7 @@ class TestTLSFingerprints:
     def test_jarm_added_as_attribute(self):
         """JARM fingerprints must remain as flat event attributes."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 3
-        mock_response.uuid = "test-uuid-3"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=3, uuid="test-uuid-3")
 
         jarm_value = "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
         client.create_ddos_event(
@@ -525,10 +608,7 @@ class TestTLSFingerprints:
     def test_mixed_fingerprints(self):
         """JA3 and JARM in the same event: JA3 as object, JARM as attribute."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 4
-        mock_response.uuid = "test-uuid-4"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=4, uuid="test-uuid-4")
 
         jarm_value = "2ad2ad16d2ad2ad22c2ad2ad2ad2ad6b2ad2ad2ad2ad2ad2ad2ad2ad2ad2ad"
         client.create_ddos_event(
@@ -553,10 +633,7 @@ class TestTLSFingerprints:
     def test_multiple_ja3_values_create_multiple_objects(self):
         """Each JA3 fingerprint value gets its own MISP object."""
         client = self._make_client()
-        mock_response = MagicMock()
-        mock_response.id = 5
-        mock_response.uuid = "test-uuid-5"
-        client.client.add_event = MagicMock(return_value=mock_response)
+        _echo_add_event(client, event_id=5, uuid="test-uuid-5")
 
         client.create_ddos_event(
             event_name="Multi JA3",
@@ -628,6 +705,159 @@ class TestTLSFingerprints:
 
 
 # ===========================================================================
+# Event types (ddos / artex), technique tags and post-upload tag check
+# ===========================================================================
+
+ARTEX_TAG = 'misp-galaxy:tool="ARTEX"'
+T1498_TAG = 'misp-galaxy:mitre-attack-pattern="Network Denial of Service - T1498"'
+T1595_TAG = 'misp-galaxy:mitre-attack-pattern="Active Scanning - T1595"'
+T1190_TAG = 'misp-galaxy:mitre-attack-pattern="Exploit Public-Facing Application - T1190"'
+T1110_TAG = 'misp-galaxy:mitre-attack-pattern="Brute Force - T1110"'
+
+
+class TestEventTypes:
+    """Event-type table, technique normalisation and create_event tagging."""
+
+    def _make_client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def _create(self, client, **kwargs):
+        return client.create_event(
+            event_name="E", event_date="2024-06-01",
+            attacker_ips=["192.0.2.1"], annotation_text="Note", **kwargs
+        )
+
+    def _submitted_tags(self, client):
+        event = client.client.add_event.call_args[0][0]
+        return [t.name for t in event.tags]
+
+    def test_event_type_table(self):
+        assert set(EVENT_TYPES) == {"ddos", "artex"}
+        assert EVENT_TYPES["ddos"]["fixed_tags"] == [T1498_TAG]
+        assert EVENT_TYPES["ddos"]["techniques"] == {}
+        assert EVENT_TYPES["artex"]["fixed_tags"] == [ARTEX_TAG]
+        assert EVENT_TYPES["artex"]["techniques"] == {
+            "scanning": T1595_TAG,
+            "exploitation": T1190_TAG,
+            "brute-force": T1110_TAG,
+        }
+        assert TECHNIQUE_ALIASES == {
+            "t1595": "scanning", "t1190": "exploitation", "t1110": "brute-force",
+        }
+
+    def test_normalize_event_type(self):
+        assert normalize_event_type(None) == "ddos"
+        assert normalize_event_type("") == "ddos"
+        assert normalize_event_type("  ") == "ddos"
+        assert normalize_event_type(" Artex ") == "artex"
+        assert normalize_event_type("ARTEX") == "artex"
+        with pytest.raises(MISPValidationError, match="Unknown event type 'artx'"):
+            normalize_event_type("artx")
+
+    def test_normalize_techniques_keys_aliases_dedupe(self):
+        result = normalize_techniques(
+            "artex", [" Scanning ", "", "T1595", "exploitation"]
+        )
+        assert result == ["scanning", "exploitation"]
+
+    def test_normalize_techniques_none_is_empty(self):
+        assert normalize_techniques("artex", None) == []
+        assert normalize_techniques("ddos", None) == []
+
+    def test_normalize_techniques_rejects_unknown(self):
+        with pytest.raises(MISPValidationError, match="recon"):
+            normalize_techniques("artex", ["recon"])
+
+    def test_techniques_on_ddos_rejected(self):
+        with pytest.raises(
+            MISPValidationError, match="Techniques are only allowed for Artex events"
+        ):
+            normalize_techniques("ddos", ["scanning"])
+        client = self._make_client()
+        with pytest.raises(MISPValidationError):
+            self._create(client, event_type="ddos", techniques=["scanning"])
+
+    def test_artex_event_tags(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        result = self._create(
+            client, event_type="artex", techniques=["scanning", "T1110"], tlp="amber"
+        )
+        tags = self._submitted_tags(client)
+        assert ARTEX_TAG in tags
+        assert T1595_TAG in tags
+        assert T1110_TAG in tags
+        assert T1190_TAG not in tags
+        assert "tlp:amber" in tags
+        assert 'workflow:state="draft"' in tags
+        assert not any("T1498" in t for t in tags)
+        assert result["event_type"] == "artex"
+
+    def test_artex_without_techniques(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        self._create(client, event_type="artex")
+        tags = self._submitted_tags(client)
+        assert ARTEX_TAG in tags
+        assert not any("mitre-attack-pattern" in t for t in tags)
+
+    def test_ddos_wrapper_unchanged(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        result = client.create_ddos_event(
+            event_name="E", event_date="2024-06-01",
+            attacker_ips=["192.0.2.1"], annotation_text="Note",
+        )
+        tags = self._submitted_tags(client)
+        assert T1498_TAG in tags
+        assert ARTEX_TAG not in tags
+        assert result["event_type"] == "ddos"
+        assert result["success"] is True
+
+    def test_objects_same_for_artex(self):
+        client = self._make_client()
+        _echo_add_event(client)
+        self._create(client, event_type="artex", destination_ips=["198.51.100.5"],
+                     destination_ports=[443])
+        event = client.client.add_event.call_args[0][0]
+        names = [o.name for o in event.objects]
+        assert "ip-port" in names
+        assert "annotation" in names
+        ip_port = [o for o in event.objects if o.name == "ip-port"][0]
+        assert any(a.value == "192.0.2.1" for a in ip_port.attributes)
+
+    def test_missing_type_tag_after_upload_raises(self):
+        client = self._make_client()
+        resp = MagicMock()
+        resp.id = 100
+        resp.uuid = "uuid-100"
+        resp.tags = []
+        resp.galaxies = []
+        client.client.add_event = MagicMock(return_value=resp)
+        with pytest.raises(MISPValidationError) as exc:
+            self._create(client, event_type="artex")
+        message = str(exc.value)
+        assert "100" in message
+        assert "/events/view/100" in message
+        assert ARTEX_TAG in message
+        assert "galaxies" in message
+        assert client.client.add_event.call_count == 1
+
+    def test_tag_found_via_galaxies_passes(self):
+        client = self._make_client()
+        resp = MagicMock()
+        resp.id = 100
+        resp.uuid = "uuid-100"
+        resp.tags = []
+        resp.galaxies = [Mock(clusters=[Mock(tag_name=ARTEX_TAG)])]
+        client.client.add_event = MagicMock(return_value=resp)
+        result = self._create(client, event_type="artex")
+        assert result["success"] is True
+        assert result["event_id"] == 100
+
+
+# ===========================================================================
 # MISPClient — create_ddos_event success paths & edge cases
 # ===========================================================================
 
@@ -639,11 +869,7 @@ class TestMISPClientCreateEvent:
             return MISPClient(url="https://misp.example.com", api_key="test_key")
 
     def _mock_add_event(self, client):
-        resp = MagicMock()
-        resp.id = 100
-        resp.uuid = "uuid-100"
-        client.client.add_event = MagicMock(return_value=resp)
-        return resp
+        return _echo_add_event(client)
 
     # --- success path -------------------------------------------------------
 
@@ -983,8 +1209,7 @@ class TestTLSObjectDetails:
             return MISPClient(url="https://misp.example.com", api_key="test_key")
 
     def _submit_event(self, client, fp_dict):
-        resp = MagicMock(); resp.id = 1; resp.uuid = "u"
-        client.client.add_event = MagicMock(return_value=resp)
+        _echo_add_event(client, event_id=1, uuid="u")
         client.create_ddos_event(
             event_name="T", event_date="2024-01-01",
             attacker_ips=["10.0.0.1"], annotation_text="T",
@@ -1389,128 +1614,66 @@ class TestConfigAdvanced:
 
 
 # ===========================================================================
-# Auto-Update Module
+# Update Check Module
 # ===========================================================================
 
-class TestAutoUpdate:
-    """Tests for the auto_update module."""
+def _git_result(returncode=0, stdout=""):
+    return MagicMock(returncode=returncode, stdout=stdout, stderr="")
 
-    def test_check_git_available_success(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
-            assert check_git_available() is True
 
-    def test_check_git_available_not_found(self):
-        with patch('src.auto_update.subprocess.run', side_effect=FileNotFoundError):
-            assert check_git_available() is False
+# `git rev-parse --show-toplevel` output for TestUpdateCheck.REPO
+_TOPLEVEL = str(Path("/some/repo").resolve()) + "\n"
 
-    def test_check_git_available_timeout(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 5)):
-            assert check_git_available() is False
 
-    def test_is_git_repository_true(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
-            assert is_git_repository() is True
+class TestUpdateCheck:
+    """Tests for the check-only update_check module."""
 
-    def test_is_git_repository_false(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.CalledProcessError(1, "git")):
-            assert is_git_repository() is False
+    REPO = Path("/some/repo")
 
-    def test_check_for_updates_available(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            # fetch succeeds, local != remote
-            mock_run.side_effect = [
-                MagicMock(returncode=0),                         # fetch
-                MagicMock(stdout="aaa\n", returncode=0),         # local HEAD
-                MagicMock(stdout="bbb\n", returncode=0),         # remote HEAD
-            ]
-            available, msg = check_for_updates()
-            assert available is True
-            assert "available" in msg.lower()
+    def _run(self, side_effect):
+        with patch('src.update_check.subprocess.run', side_effect=side_effect):
+            return check_for_update(self.REPO)
 
-    def test_check_for_updates_up_to_date(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.side_effect = [
-                MagicMock(returncode=0),
-                MagicMock(stdout="same\n", returncode=0),
-                MagicMock(stdout="same\n", returncode=0),
-            ]
-            available, msg = check_for_updates()
-            assert available is False
-            assert "up to date" in msg.lower()
+    def test_behind_reports_count(self):
+        status = self._run([_git_result(0, _TOPLEVEL), _git_result(0), _git_result(0, "3\n")])
+        assert status.state == "behind"
+        assert status.behind == 3
+        assert "git pull" in status.message
 
-    def test_check_for_updates_fetch_fails(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=1, stderr="fail")
-            available, msg = check_for_updates()
-            assert available is False
+    def test_up_to_date(self):
+        status = self._run([_git_result(0, _TOPLEVEL), _git_result(0), _git_result(0, "0\n")])
+        assert status.state == "up_to_date"
+        assert status.behind == 0
 
-    def test_check_for_updates_timeout(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 10)):
-            available, msg = check_for_updates()
-            assert available is False
-            assert "timeout" in msg.lower()
+    def test_no_git_skips(self):
+        assert self._run(FileNotFoundError).state == "skipped"
 
-    def test_pull_updates_success(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(stdout="Updated 3 files", returncode=0)
-            success, msg = pull_updates()
-            assert success is True
+    def test_not_a_repo_skips(self):
+        assert self._run([_git_result(128)]).state == "skipped"
 
-    def test_pull_updates_already_up_to_date(self):
-        with patch('src.auto_update.subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(stdout="Already up to date.", returncode=0)
-            success, msg = pull_updates()
-            assert success is True
-            assert "up to date" in msg.lower()
+    def test_fetch_failure_skips(self):
+        assert self._run([_git_result(0, _TOPLEVEL), _git_result(1)]).state == "skipped"
 
-    def test_pull_updates_failure(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.CalledProcessError(1, "git", stderr="conflict")):
-            success, msg = pull_updates()
-            assert success is False
+    def test_missing_origin_main_skips(self):
+        status = self._run([_git_result(0, _TOPLEVEL), _git_result(0), _git_result(128)])
+        assert status.state == "skipped"
 
-    def test_pull_updates_timeout(self):
-        with patch('src.auto_update.subprocess.run', side_effect=subprocess.TimeoutExpired("git", 15)):
-            success, msg = pull_updates()
-            assert success is False
-            assert "timed out" in msg.lower()
+    def test_timeout_skips(self):
+        assert self._run(subprocess.TimeoutExpired("git", 10)).state == "skipped"
 
-    def test_auto_update_no_git(self):
-        with patch('src.auto_update.check_git_available', return_value=False):
-            updated, msg = auto_update()
-            assert updated is False
-            assert "not available" in msg.lower()
+    def test_unparseable_count_skips(self):
+        status = self._run([_git_result(0, _TOPLEVEL), _git_result(0), _git_result(0, "oops")])
+        assert status.state == "skipped"
 
-    def test_auto_update_not_repo(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=False):
-                updated, msg = auto_update()
-                assert updated is False
-                assert "not a git" in msg.lower()
-
-    def test_auto_update_up_to_date(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=True):
-                with patch('src.auto_update.check_for_updates', return_value=(False, "Already up to date")):
-                    updated, msg = auto_update()
-                    assert updated is False
-
-    def test_auto_update_pulls_successfully(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=True):
-                with patch('src.auto_update.check_for_updates', return_value=(True, "Updates available")):
-                    with patch('src.auto_update.pull_updates', return_value=(True, "Success")):
-                        updated, msg = auto_update()
-                        assert updated is True
-
-    def test_auto_update_pull_fails(self):
-        with patch('src.auto_update.check_git_available', return_value=True):
-            with patch('src.auto_update.is_git_repository', return_value=True):
-                with patch('src.auto_update.check_for_updates', return_value=(True, "Updates available")):
-                    with patch('src.auto_update.pull_updates', return_value=(False, "conflict")):
-                        updated, msg = auto_update()
-                        assert updated is False
+    def test_runs_in_repo_dir_and_never_pulls(self):
+        with patch('src.update_check.subprocess.run',
+                   side_effect=[_git_result(0, _TOPLEVEL), _git_result(0), _git_result(0, "1\n")]) as mock_run:
+            check_for_update(self.REPO)
+        assert mock_run.call_count == 3
+        for c in mock_run.call_args_list:
+            assert c.kwargs["cwd"] == self.REPO
+            assert "pull" not in c.args[0]
+            assert c.kwargs["env"]["GIT_TERMINAL_PROMPT"] == "0"
 
 
 # ===========================================================================
@@ -1556,8 +1719,7 @@ class TestInteractiveCLI:
     def test_run_success(self):
         """Interactive run succeeds with mocked prompts."""
         client = self._make_client()
-        resp = MagicMock(); resp.id = 99; resp.uuid = "u-99"
-        client.client.add_event = MagicMock(return_value=resp)
+        _echo_add_event(client, event_id=99, uuid="u-99")
 
         cli = InteractiveCLI(client)
 
@@ -1636,6 +1798,104 @@ class TestInteractiveCLI:
         # Should not raise
         cli.display_summary(data)
 
+    # --- event type / technique prompts -----------------------------------
+
+    def _script(self, type_answer, technique_answers=None):
+        """Prompt answers for a full session; technique_answers only for Artex."""
+        answers = [type_answer, "Name", "2024-01-01", "Ann", "192.0.2.1", "", "", "2"]
+        if technique_answers is not None:
+            answers.extend(technique_answers)
+        answers.append("")  # no fingerprint type
+        return answers
+
+    def _run_prompts(self, answers):
+        cli = InteractiveCLI(self._make_client())
+        with patch('src.cli_interactive.Prompt.ask', side_effect=answers) as ask:
+            data = cli.prompt_event_details()
+        return data, ask
+
+    def test_prompts_event_type_first(self):
+        data, ask = self._run_prompts(self._script("2", [""]))
+        assert data["event_type"] == "artex"
+        assert "Event type" in ask.call_args_list[0].args[0]
+
+    def test_prompts_event_type_default_ddos(self):
+        data, ask = self._run_prompts(self._script("1"))
+        assert data["event_type"] == "ddos"
+        assert ask.call_args_list[0].kwargs["default"] == "1"
+
+    def test_invalid_event_type_reprompts(self):
+        answers = ["9"] + self._script("2", [""])
+        data, _ = self._run_prompts(answers)
+        assert data["event_type"] == "artex"
+
+    def test_artex_techniques_prompt(self):
+        data, _ = self._run_prompts(self._script("2", ["1,3"]))
+        assert data["techniques"] == ["scanning", "brute-force"]
+
+    def test_artex_techniques_empty_is_none(self):
+        data, _ = self._run_prompts(self._script("2", [""]))
+        assert data["techniques"] is None
+
+    def test_artex_techniques_invalid_reprompts(self):
+        data, _ = self._run_prompts(self._script("2", ["5", "2"]))
+        assert data["techniques"] == ["exploitation"]
+
+    def test_artex_techniques_dedupes_and_tolerates_spaces(self):
+        data, _ = self._run_prompts(self._script("2", [" 3 , 1,3,"]))
+        assert data["techniques"] == ["brute-force", "scanning"]
+
+    def test_ddos_skips_techniques_prompt(self):
+        data, ask = self._run_prompts(self._script("1"))
+        assert data["techniques"] is None
+        assert not any("echnique" in str(c.args[0]) for c in ask.call_args_list)
+
+    def test_annotation_hint_uses_label(self, capsys):
+        self._run_prompts(self._script("2", [""]))
+        assert "about the Artex activity" in capsys.readouterr().out
+
+    def test_summary_shows_type_and_techniques(self, capsys):
+        cli = InteractiveCLI(self._make_client())
+        cli.display_summary({
+            "event_name": "T", "event_date": "2024-01-01",
+            "attacker_ips": ["192.0.2.1"], "annotation_text": "A", "tlp": "green",
+            "event_type": "artex", "techniques": ["scanning", "brute-force"],
+        })
+        out = capsys.readouterr().out
+        assert "Event Type" in out
+        assert "Artex" in out
+        assert "Active Scanning" in out
+        assert "Brute Force" in out
+
+    def test_summary_ddos_has_no_techniques_row(self, capsys):
+        cli = InteractiveCLI(self._make_client())
+        cli.display_summary({
+            "event_name": "T", "event_date": "2024-01-01",
+            "attacker_ips": ["192.0.2.1"], "annotation_text": "A", "tlp": "green",
+            "event_type": "ddos", "techniques": None,
+        })
+        out = capsys.readouterr().out
+        assert "DDoS" in out
+        assert "Techniques" not in out
+
+    def test_run_calls_create_event(self):
+        client = self._make_client()
+        client.create_event = MagicMock(return_value={
+            "event_id": 5, "event_uuid": "u-5", "url": "u", "event_type": "artex"})
+        cli = InteractiveCLI(client)
+        data = {
+            "event_name": "T", "event_date": "2024-01-01",
+            "attacker_ips": ["192.0.2.1"], "destination_ips": None,
+            "destination_ports": None, "annotation_text": "A", "tlp": "green",
+            "tls_fingerprints": None, "event_type": "artex",
+            "techniques": ["scanning"],
+        }
+        with patch.object(cli, 'prompt_event_details', return_value=data):
+            with patch('src.cli_interactive.Confirm.ask', return_value=True):
+                result = cli.run()
+        client.create_event.assert_called_once_with(**data)
+        assert result["event_id"] == 5
+
 
 # ===========================================================================
 # BulkUploadCLI
@@ -1672,8 +1932,7 @@ class TestBulkUploadCLI:
 
     def test_upload_events_all_succeed(self):
         client = self._make_client()
-        resp = MagicMock(); resp.id = 10; resp.uuid = "u-10"
-        client.client.add_event = MagicMock(return_value=resp)
+        _echo_add_event(client, event_id=10, uuid="u-10")
 
         bulk = BulkUploadCLI(client)
         events = [
@@ -1688,10 +1947,16 @@ class TestBulkUploadCLI:
 
     def test_upload_events_partial_failure(self):
         client = self._make_client()
-        resp = MagicMock(); resp.id = 10; resp.uuid = "u-10"
-        client.client.add_event = MagicMock(
-            side_effect=[resp, MISPConnectionError("fail"), resp]
-        )
+        echo = _echo_add_event(client, event_id=10, uuid="u-10").side_effect
+        outcomes = iter([None, MISPConnectionError("fail"), None])
+
+        def add_event(event, **kwargs):
+            outcome = next(outcomes)
+            if outcome is not None:
+                raise outcome
+            return echo(event, **kwargs)
+
+        client.client.add_event = MagicMock(side_effect=add_event)
 
         bulk = BulkUploadCLI(client)
         events = [
@@ -1756,6 +2021,24 @@ class TestBulkUploadCLI:
             result = bulk.run(str(f))
             assert result is None
 
+    def test_bulk_calls_create_event_with_type(self, capsys):
+        client = self._make_client()
+        client.create_event = MagicMock(return_value={
+            "event_id": 7, "event_uuid": "uuid-7777", "url": "u",
+            "event_name": "E", "event_type": "artex"})
+        bulk = BulkUploadCLI(client)
+        events = [{"event_name": "E", "event_date": "2024-01-01",
+                   "attacker_ips": ["192.0.2.1"], "annotation_text": "A",
+                   "tlp": "green", "event_type": "artex",
+                   "techniques": ["scanning"]}]
+        results = bulk.upload_events(events)
+        kwargs = client.create_event.call_args.kwargs
+        assert kwargs["event_type"] == "artex"
+        assert kwargs["techniques"] == ["scanning"]
+        assert results["successful"][0]["event_type"] == "artex"
+        bulk.display_results(results)
+        assert "Artex" in capsys.readouterr().out
+
     def test_display_results_no_crash(self):
         client = self._make_client()
         bulk = BulkUploadCLI(client)
@@ -1782,19 +2065,61 @@ class TestCLICommands:
         assert result.exit_code == 0
         assert "1.0.0" in result.output
 
+    def test_update_notice_printed_when_behind(self):
+        from main import cli
+        status = UpdateStatus("behind", 2, "Update available: 2 new commit(s) on main.")
+        with patch('main.check_for_update', return_value=status):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.check_updates = True
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+                result = CliRunner().invoke(cli, ['template'], obj={})
+        assert result.exit_code == 0
+        assert "Update available" in result.output
+
+    def test_update_check_skipped_when_disabled(self):
+        from main import cli
+        with patch('main.check_for_update') as mock_check:
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.check_updates = False
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+                result = CliRunner().invoke(cli, ['template'], obj={})
+        assert result.exit_code == 0
+        mock_check.assert_not_called()
+
+    def test_update_check_exception_is_swallowed(self):
+        from main import cli
+        with patch('main.check_for_update', side_effect=RuntimeError("boom")):
+            with patch('main.Config') as mock_config:
+                cfg = MagicMock()
+                cfg.check_updates = True
+                cfg.log_level = "INFO"
+                cfg.log_file = None
+                mock_config.return_value = cfg
+                result = CliRunner().invoke(cli, ['template'], obj={})
+        assert result.exit_code == 0
+
     def test_template_command(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             runner = CliRunner()
             result = runner.invoke(cli, ['template'], obj={})
             assert result.exit_code == 0
             assert "Required Fields" in result.output
             assert "ja3" in result.output
             assert "ja4" in result.output
+            assert "event_type" in result.output
+            assert "techniques" in result.output
+            assert "T1595" in result.output
 
     def test_test_connection_success(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1814,7 +2139,7 @@ class TestCLICommands:
 
     def test_test_connection_failure(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1841,7 +2166,7 @@ class TestCLICommands:
         f = tmp_path / "events.csv"
         f.write_text(csv)
 
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1868,7 +2193,7 @@ class TestCLICommands:
         from main import cli
         output_file = tmp_path / "export.json"
 
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config') as mock_config:
                 cfg = MagicMock()
                 cfg.misp_url = "https://misp.example.com"
@@ -1900,7 +2225,7 @@ class TestCLICommands:
 
     def test_config_error_on_startup(self):
         from main import cli
-        with patch('main.auto_update', return_value=(False, "Already up to date")):
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
             with patch('main.Config', side_effect=ConfigurationError("missing MISP_URL")):
                 runner = CliRunner()
                 result = runner.invoke(cli, ['test-connection'], obj={})
@@ -1947,3 +2272,578 @@ class TestRetryDecorator:
 
 
 # Run tests with: pytest tests/test_misp_cli.py -v
+
+
+# ---------------------------------------------------------------------------
+# Shipped templates and samples
+# ---------------------------------------------------------------------------
+
+TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "templates"
+SHIPPED_SAMPLES = sorted(TEMPLATES_DIR.glob("sample_*.csv")) + [
+    TEMPLATES_DIR / "bulk_test_50_events.csv"
+]
+
+
+def _process_sample(path):
+    return CSVProcessor().process_csv(str(path), skip_invalid=True)
+
+
+class TestShippedTemplatesAndSamples:
+    """Templates and samples shipped in templates/ must stay valid."""
+
+    def test_expected_files_exist(self):
+        for name in (
+            "ddos_event_template.csv",
+            "artex_event_template.csv",
+            "sample_artex_events.csv",
+            "sample_mixed_events.csv",
+        ):
+            assert (TEMPLATES_DIR / name).exists(), name
+
+    @pytest.mark.parametrize("path", SHIPPED_SAMPLES, ids=lambda p: p.name)
+    def test_shipped_samples_validate(self, path):
+        result = _process_sample(path)
+        assert result["invalid_rows"] == []
+        assert len(result["valid_events"]) >= 1
+
+    def test_sample_artex_has_artex_rows(self):
+        events = _process_sample(TEMPLATES_DIR / "sample_artex_events.csv")["valid_events"]
+        assert len(events) == 5
+        assert all(e["event_type"] == "artex" for e in events)
+        used = set()
+        for e in events:
+            used.update(e["techniques"] or [])
+        assert used == {"scanning", "exploitation", "brute-force"}
+        assert any(not e["techniques"] for e in events)
+
+    def test_sample_mixed_has_both_types(self):
+        events = _process_sample(TEMPLATES_DIR / "sample_mixed_events.csv")["valid_events"]
+        types = [e["event_type"] for e in events]
+        assert types.count("ddos") == 3
+        assert types.count("artex") == 3
+
+    @pytest.mark.parametrize(
+        "path", sorted(TEMPLATES_DIR.glob("*_template.csv")), ids=lambda p: p.name
+    )
+    def test_templates_header_complete(self, path):
+        import csv as _csv
+        lines = path.read_text(encoding="utf-8").splitlines()
+        header_line = next(l for l in lines if l.strip() and not l.startswith("#"))
+        header = next(_csv.reader([header_line]))
+        for field in DDoSEventValidator.REQUIRED_FIELDS + ["event_type", "techniques"]:
+            assert field in header
+
+    @pytest.mark.parametrize("path", SHIPPED_SAMPLES, ids=lambda p: p.name)
+    def test_samples_use_documentation_ips(self, path):
+        import ipaddress
+        allowed = [ipaddress.ip_network(n) for n in (
+            "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"
+        )]
+        for e in _process_sample(path)["valid_events"]:
+            for ip in list(e["attacker_ips"]) + list(e.get("destination_ips") or []):
+                addr = ipaddress.ip_address(ip)
+                assert addr.is_private or any(addr in n for n in allowed), ip
+
+
+def _live_header(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return next(l for l in lines if l.strip() and not l.startswith("#"))
+
+
+def _process_text(tmp_path, header, rows):
+    f = tmp_path / "examples.csv"
+    f.write_text("\n".join([header] + rows) + "\n", encoding="utf-8")
+    return CSVProcessor().process_csv(str(f), skip_invalid=True)
+
+
+class TestExampleRowsAlignWithHeaders:
+    @pytest.mark.parametrize(
+        "path", sorted(TEMPLATES_DIR.glob("*_template.csv")), ids=lambda p: p.name
+    )
+    def test_template_commented_examples_are_valid(self, path, tmp_path):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        start = next(i for i, l in enumerate(lines) if "EXAMPLE ROWS" in l)
+        rows = []
+        for l in lines[start + 1:]:
+            if l.startswith("# ") and l[2:3].isdigit():
+                rows.append(l[2:])
+            elif rows and not l.startswith("# "):
+                break
+        assert len(rows) == 2
+        result = _process_text(tmp_path, _live_header(path), rows)
+        assert result["invalid_rows"] == []
+        assert len(result["valid_events"]) == 2
+
+    def test_template_command_printed_examples_are_valid(self, tmp_path):
+        from main import cli
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
+            output = CliRunner().invoke(cli, ['template'], obj={}).output
+        # Rich wraps long lines; re-join each example block into one row
+        rows = []
+        block = None
+        for l in output.splitlines():
+            if l.startswith("Example"):
+                block = []
+                rows.append(block)
+            elif block is not None and l.strip():
+                block.append(l.strip())
+            elif block is not None:
+                block = None
+        rows = [" ".join(b) for b in rows]
+        assert len(rows) == 3
+        header = _live_header(TEMPLATES_DIR / "ddos_event_template.csv")
+        # Printed examples omit trailing empty columns; pad so only the
+        # leading column alignment is under test
+        width = len(header.split(","))
+        rows = [r + "," * (width - len(next(__import__("csv").reader([r])))) for r in rows]
+        result = _process_text(tmp_path, header, rows)
+        assert result["invalid_rows"] == []
+        types = [e["event_type"] for e in result["valid_events"]]
+        assert sorted(types) == ["artex", "ddos", "ddos"]
+        artex = next(e for e in result["valid_events"] if e["event_type"] == "artex")
+        assert artex["techniques"] == ["scanning", "exploitation"]
+
+
+# ---------------------------------------------------------------------------
+# Final review fixes (C1, I1-I4, M1, M2, M5)
+# ---------------------------------------------------------------------------
+
+import src.misp_client as mc_mod
+
+LEGACY_SAMPLES = {"sample_events.csv", "bulk_test_50_events.csv"}
+_RFC5737 = ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24")
+
+
+def _write_csv(tmp_path, text, name="f.csv"):
+    f = tmp_path / name
+    f.write_text(text, encoding="utf-8")
+    return str(f)
+
+
+class TestCsvHeaderAndExtraCells:
+    """C1: header variants and stray cells must never silently become DDoS."""
+
+    ROW = "2024-01-01,E,192.0.2.1,Ann"
+
+    def test_header_case_variant_is_normalised(self, tmp_path):
+        p = _write_csv(tmp_path, "date,event_name,attacker_ips,annotation_text,Event_Type,Techniques\n"
+                       + self.ROW + ",artex,scanning\n")
+        ev = CSVProcessor().process_csv(p)["valid_events"][0]
+        assert ev["event_type"] == "artex"
+        assert ev["techniques"] == ["scanning"]
+
+    def test_header_trailing_space_is_normalised(self, tmp_path):
+        p = _write_csv(tmp_path, " Date ,event_name,attacker_ips,annotation_text,event_type \n"
+                       + self.ROW + ",artex\n")
+        assert CSVProcessor().process_csv(p)["valid_events"][0]["event_type"] == "artex"
+
+    @pytest.mark.parametrize("bad", ["type", "Event Type", "attack_type", "technique", "mitre_techniques"])
+    def test_lookalike_header_rejected(self, tmp_path, bad):
+        p = _write_csv(tmp_path, f"date,event_name,attacker_ips,annotation_text,{bad}\n"
+                       + self.ROW + ",artex\n")
+        with pytest.raises(CSVValidationError) as exc:
+            CSVProcessor().process_csv(p)
+        assert bad in str(exc.value)
+
+    def test_duplicate_event_type_header_rejected(self, tmp_path):
+        p = _write_csv(tmp_path, "date,event_name,attacker_ips,annotation_text,event_type,Event_Type\n"
+                       + self.ROW + ",ddos,artex\n")
+        with pytest.raises(CSVValidationError, match="event_type"):
+            CSVProcessor().process_csv(p)
+
+    def test_unknown_unrelated_column_allowed(self, tmp_path):
+        p = _write_csv(tmp_path, "date,event_name,attacker_ips,annotation_text,analyst\n"
+                       + self.ROW + ",bob\n")
+        assert len(CSVProcessor().process_csv(p)["valid_events"]) == 1
+
+    def test_extra_non_empty_cells_row_error(self, tmp_path):
+        legacy = (TEMPLATES_DIR / "sample_events.csv").read_text(encoding="utf-8")
+        lines = [l for l in legacy.splitlines() if l.strip() and not l.startswith("#")]
+        p = _write_csv(tmp_path, lines[0] + "\n" + lines[1] + ",artex,scanning\n")
+        with pytest.raises(CSVValidationError) as exc:
+            CSVProcessor().process_csv(p)
+        assert str(exc.value).startswith("Row 2:")
+        assert "artex" in str(exc.value)
+
+    def test_extra_non_empty_cells_skipped_with_skip_invalid(self, tmp_path):
+        p = _write_csv(tmp_path, "date,event_name,attacker_ips,annotation_text\n"
+                       + self.ROW + ",artex\n" + self.ROW + "\n")
+        result = CSVProcessor().process_csv(p, skip_invalid=True)
+        assert len(result["valid_events"]) == 1
+        assert result["invalid_rows"][0][0] == 2
+
+    def test_trailing_empty_cells_allowed(self, tmp_path):
+        p = _write_csv(tmp_path, "date,event_name,attacker_ips,annotation_text\n"
+                       + self.ROW + ",, ,\n")
+        assert len(CSVProcessor().process_csv(p)["valid_events"]) == 1
+
+
+class TestCsvShortRows:
+    """I1: a row shorter than the header is a normal row error, not a crash."""
+
+    HEADER = "date,event_name,attacker_ips,annotation_text,tlp\n"
+
+    def test_short_row_missing_required_is_row_error(self, tmp_path):
+        p = _write_csv(tmp_path, self.HEADER + "2024-01-01,E\n")
+        with pytest.raises(CSVValidationError) as exc:
+            CSVProcessor().process_csv(p)
+        assert "Row 2" in str(exc.value)
+        assert "Missing required field 'attacker_ips'" in str(exc.value)
+
+    def test_short_row_skipped_and_rest_processed(self, tmp_path):
+        p = _write_csv(tmp_path, self.HEADER + "2024-01-01,E\n"
+                       "2024-01-02,F,192.0.2.1,Ann,green\n")
+        result = CSVProcessor().process_csv(p, skip_invalid=True)
+        assert len(result["valid_events"]) == 1
+        assert result["invalid_rows"][0][0] == 2
+
+    def test_short_row_missing_only_optional_is_valid(self, tmp_path):
+        p = _write_csv(tmp_path, self.HEADER + "2024-01-01,E,192.0.2.1,Ann\n")
+        ev = CSVProcessor().process_csv(p)["valid_events"][0]
+        assert ev["tlp"] == "green"
+
+
+def _resp(event_id=100, tags=(), clusters=()):
+    resp = MagicMock()
+    resp.id = event_id
+    resp.uuid = f"uuid-{event_id}"
+    resp.tags = []
+    for name in tags:
+        tag = Mock()
+        tag.name = name
+        resp.tags.append(tag)
+    resp.galaxies = [Mock(clusters=[Mock(tag_name=c) for c in clusters])] if clusters else []
+    return resp
+
+
+class TestStrictGalaxyTagCheck:
+    """I2: galaxy tags only count when MISP resolved them to a galaxy cluster."""
+
+    def _client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def _create(self, client, **kwargs):
+        return client.create_event(event_name="E", event_date="2024-06-01",
+                                   attacker_ips=["192.0.2.1"], annotation_text="N", **kwargs)
+
+    def test_ddos_missing_t1498_raises(self):
+        client = self._client()
+        client.client.add_event = MagicMock(return_value=_resp(tags=["tlp:green"], clusters=["x"]))
+        client.client.get_event = MagicMock(return_value=_resp(tags=["tlp:green"], clusters=["x"]))
+        with pytest.raises(mc_mod.MISPTagCheckError) as exc:
+            self._create(client)
+        assert exc.value.missing == [T1498_TAG]
+        assert client.client.add_event.call_count == 1
+
+    def test_requested_technique_missing_raises(self):
+        client = self._client()
+        r = _resp(tags=[ARTEX_TAG, T1595_TAG], clusters=[ARTEX_TAG])
+        client.client.add_event = MagicMock(return_value=r)
+        client.client.get_event = MagicMock(return_value=r)
+        with pytest.raises(mc_mod.MISPTagCheckError) as exc:
+            self._create(client, event_type="artex", techniques=["scanning"])
+        assert exc.value.missing == [T1595_TAG]
+
+    def test_plain_lookalike_tag_without_cluster_raises(self):
+        client = self._client()
+        r = _resp(tags=[ARTEX_TAG])
+        client.client.add_event = MagicMock(return_value=r)
+        client.client.get_event = MagicMock(return_value=r)
+        with pytest.raises(mc_mod.MISPTagCheckError) as exc:
+            self._create(client, event_type="artex")
+        err = exc.value
+        assert isinstance(err, MISPValidationError)
+        assert err.event_id == 100
+        assert err.url == "https://misp.example.com/events/view/100"
+        assert err.missing == [ARTEX_TAG]
+        assert err.url in str(err) and ARTEX_TAG in str(err)
+
+    def test_tag_present_as_cluster_passes_without_refetch(self):
+        client = self._client()
+        client.client.add_event = MagicMock(
+            return_value=_resp(tags=[ARTEX_TAG], clusters=[ARTEX_TAG, T1110_TAG]))
+        client.client.get_event = MagicMock()
+        result = self._create(client, event_type="artex", techniques=["T1110"])
+        assert result["success"] is True
+        client.client.get_event.assert_not_called()
+
+    def test_response_without_galaxies_falls_back_to_one_get_event(self):
+        client = self._client()
+        client.client.add_event = MagicMock(return_value=_resp(tags=[ARTEX_TAG]))
+        client.client.get_event = MagicMock(
+            return_value=_resp(tags=[ARTEX_TAG], clusters=[ARTEX_TAG]))
+        result = self._create(client, event_type="artex")
+        assert result["event_id"] == 100
+        assert client.client.add_event.call_count == 1
+        client.client.get_event.assert_called_once()
+        assert client.client.get_event.call_args[0][0] == 100
+
+    def test_refetch_failure_is_tag_check_error_not_retried(self):
+        from pymisp.exceptions import PyMISPError
+        client = self._client()
+        client.client.add_event = MagicMock(return_value=_resp(tags=[ARTEX_TAG]))
+        client.client.get_event = MagicMock(side_effect=PyMISPError("down"))
+        with patch('src.misp_client.time.sleep'):
+            with pytest.raises(mc_mod.MISPTagCheckError) as exc:
+                self._create(client, event_type="artex")
+        assert client.client.add_event.call_count == 1
+        assert client.client.get_event.call_count == 1
+        assert exc.value.missing == [ARTEX_TAG]
+
+    def test_mitre_cluster_constant_removed(self):
+        assert not hasattr(MISPClient, "MITRE_GALAXY_CLUSTER")
+
+
+class TestNormalizeTechniquesString:
+    """M5: a plain string is one technique, not a sequence of characters."""
+
+    def test_str_is_single_item(self):
+        assert normalize_techniques("artex", "scanning") == ["scanning"]
+        assert normalize_techniques("artex", " T1190 ") == ["exploitation"]
+
+    def test_blank_str_is_empty(self):
+        assert normalize_techniques("artex", "  ") == []
+
+
+def _tag_err(event_id=5, missing=(ARTEX_TAG,)):
+    url = f"https://misp.example.com/events/view/{event_id}"
+    return mc_mod.MISPTagCheckError(
+        f"Event {event_id} was created as a draft ({url}) but MISP did not apply tag(s): {list(missing)}. hint",
+        event_id=event_id, url=url, missing=list(missing))
+
+
+class TestTagsIncompleteBucket:
+    """I3 / M6: events created with incomplete tags are their own outcome."""
+
+    def _client(self):
+        with patch('src.misp_client.ExpandedPyMISP'):
+            return MISPClient(url="https://misp.example.com", api_key="test_key")
+
+    def _events(self, n=2):
+        return [{"event_name": f"E{i}", "event_date": "2024-01-01",
+                 "attacker_ips": ["192.0.2.1"], "annotation_text": "A", "tlp": "green"}
+                for i in range(n)]
+
+    def test_upload_events_buckets_tag_check_errors(self):
+        client = self._client()
+        long_missing = [ARTEX_TAG, T1190_TAG, T1110_TAG]
+        client.create_event = MagicMock(side_effect=[
+            _tag_err(5, long_missing),
+            {"event_id": 6, "event_uuid": "uuid-6", "url": "u6", "event_type": "ddos"},
+        ])
+        results = BulkUploadCLI(client).upload_events(self._events())
+        assert len(results["successful"]) == 1
+        assert results["failed"] == []
+        assert len(results["tags_incomplete"]) == 1
+        entry = results["tags_incomplete"][0]
+        assert entry["event_id"] == 5
+        assert entry["url"] == "https://misp.example.com/events/view/5"
+        assert entry["missing"] == long_missing
+
+    def test_display_shows_untruncated_url_and_tags(self, capsys):
+        client = self._client()
+        bulk = BulkUploadCLI(client)
+        bulk.console = __import__("rich.console", fromlist=["Console"]).Console(width=400)
+        long_url = "https://misp.example.com/" + "x" * 120 + "/events/view/5"
+        results = {
+            "total": 1, "successful": [], "failed": [],
+            "tags_incomplete": [{"event_name": "E0", "event_id": 5, "url": long_url,
+                                 "missing": [ARTEX_TAG, T1190_TAG, T1110_TAG],
+                                 "error": "x"}],
+            "duration_seconds": 1.0,
+        }
+        bulk.display_results(results)
+        out = capsys.readouterr().out
+        assert long_url in out
+        for tag in (ARTEX_TAG, T1190_TAG, T1110_TAG):
+            assert tag in out
+        assert "do NOT re-upload" in out
+
+    def test_run_counts_bucket_separately(self, tmp_path, capsys):
+        client = self._client()
+        client.create_event = MagicMock(side_effect=[
+            _tag_err(5),
+            {"event_id": 6, "event_uuid": "uuid-6", "url": "u6", "event_type": "ddos"},
+        ])
+        p = _write_csv(tmp_path, "date,event_name,attacker_ips,annotation_text\n"
+                       "2024-01-01,E0,192.0.2.1,A\n2024-01-01,E1,192.0.2.2,A\n")
+        bulk = BulkUploadCLI(client)
+        results = bulk.run(p)
+        assert results["failed"] == []
+        assert len(results["tags_incomplete"]) == 1
+        out = capsys.readouterr().out
+        assert "All 1 events uploaded successfully" not in out
+        assert "tags incomplete" in out.lower()
+
+    def test_main_bulk_exits_nonzero_on_tags_incomplete(self, tmp_path):
+        from main import cli
+        f = tmp_path / "events.csv"
+        f.write_text("date,event_name,attacker_ips,annotation_text\n2024-01-01,T,192.0.2.1,A\n")
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")), \
+                patch('main.Config') as mock_config, patch('main.MISPClient'), \
+                patch('main.BulkUploadCLI') as mock_bulk_cls:
+            cfg = MagicMock(misp_url="https://misp.example.com", misp_api_key="key123",
+                            misp_verify_ssl=False, misp_timeout=30, misp_max_retries=3,
+                            log_level="INFO", log_file=None)
+            mock_config.return_value = cfg
+            mock_bulk_cls.return_value.run.return_value = {
+                "total": 1, "successful": [], "failed": [],
+                "tags_incomplete": [{"event_id": 5}], "duration_seconds": 0.1}
+            result = CliRunner().invoke(cli, ['bulk', str(f)], obj={})
+        assert result.exit_code == 1
+
+    def test_interactive_tag_check_heading(self, capsys):
+        client = self._client()
+        client.create_event = MagicMock(side_effect=_tag_err(5))
+        cli = InteractiveCLI(client)
+        cli.console = __import__("rich.console", fromlist=["Console"]).Console(width=400)
+        with patch.object(cli, 'prompt_event_details', return_value=self._events(1)[0]), \
+                patch('src.cli_interactive.Confirm.ask', return_value=True):
+            assert cli.run() is None
+        out = capsys.readouterr().out
+        assert "Event created but tags incomplete" in out
+        assert "Validation Error" not in out
+        assert "https://misp.example.com/events/view/5" in out
+
+
+class TestUpdateCheckHardening:
+    """I4 / M1: no interactive prompts, no pipe waits, no parent-repo checks."""
+
+    REPO = Path("/some/repo")
+
+    def _run(self, results):
+        with patch('src.update_check.subprocess.run', side_effect=results) as m:
+            status = check_for_update(self.REPO)
+        return status, m
+
+    def test_toplevel_used_and_parent_repo_skips(self):
+        status, m = self._run([_git_result(0, "/some\n")])
+        assert status.state == "skipped"
+        assert m.call_args_list[0].args[0] == ["git", "rev-parse", "--show-toplevel"]
+        assert m.call_count == 1
+
+    def test_toplevel_matching_repo_proceeds(self):
+        status, _ = self._run([_git_result(0, str(self.REPO.resolve()) + "\n"),
+                               _git_result(0), _git_result(0, "2\n")])
+        assert status.state == "behind"
+
+    def test_toplevel_case_insensitive_on_windows(self):
+        import os
+        if os.name != "nt":
+            pytest.skip("Windows-only path comparison")
+        status, _ = self._run([_git_result(0, str(self.REPO.resolve()).upper() + "\n"),
+                               _git_result(0), _git_result(0, "0\n")])
+        assert status.state == "up_to_date"
+
+    def test_no_stdin_and_fetch_output_discarded(self):
+        _, m = self._run([_git_result(0, str(self.REPO.resolve()) + "\n"),
+                          _git_result(0), _git_result(0, "0\n")])
+        for c in m.call_args_list:
+            assert c.kwargs["stdin"] is subprocess.DEVNULL
+            env = c.kwargs["env"]
+            assert env["GIT_TERMINAL_PROMPT"] == "0"
+            assert env["GIT_SSH_COMMAND"] == "ssh -o BatchMode=yes -o ConnectTimeout=5"
+            assert env["GCM_INTERACTIVE"] == "never"
+            assert env["GIT_HTTP_LOW_SPEED_LIMIT"] == "1000"
+            assert env["GIT_HTTP_LOW_SPEED_TIME"] == "5"
+            assert "timeout" in c.kwargs
+        fetch = m.call_args_list[1]
+        assert fetch.args[0][:2] == ["git", "fetch"]
+        assert fetch.kwargs["stdout"] is subprocess.DEVNULL
+        assert fetch.kwargs["stderr"] is subprocess.DEVNULL
+        assert not fetch.kwargs.get("capture_output")
+
+
+def _template_example_rows(path):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start = next(i for i, l in enumerate(lines) if "EXAMPLE ROWS" in l)
+    return [l[2:] for l in lines[start + 1:] if l.startswith("# ") and l[2:3].isdigit()]
+
+
+def _assert_rfc5737(ips):
+    import ipaddress
+    allowed = [ipaddress.ip_network(n) for n in _RFC5737]
+    for ip in ips:
+        assert any(ipaddress.ip_address(ip) in n for n in allowed), ip
+
+
+class TestDocumentationIPsStrict:
+    """M2: new samples, template example rows and printed examples use RFC 5737 only."""
+
+    NEW_FILES = sorted(p for p in TEMPLATES_DIR.glob("*.csv") if p.name not in LEGACY_SAMPLES)
+
+    @pytest.mark.parametrize("path", [p for p in sorted(TEMPLATES_DIR.glob("sample_*.csv"))
+                                      if p.name not in LEGACY_SAMPLES], ids=lambda p: p.name)
+    def test_new_samples_rfc5737_only(self, path):
+        for e in _process_sample(path)["valid_events"]:
+            _assert_rfc5737(list(e["attacker_ips"]) + list(e.get("destination_ips") or []))
+
+    @pytest.mark.parametrize("path", sorted(TEMPLATES_DIR.glob("*_template.csv")), ids=lambda p: p.name)
+    def test_template_example_rows_rfc5737_only(self, path, tmp_path):
+        result = _process_text(tmp_path, _live_header(path), _template_example_rows(path))
+        assert len(result["valid_events"]) == 2
+        for e in result["valid_events"]:
+            _assert_rfc5737(list(e["attacker_ips"]) + list(e.get("destination_ips") or []))
+
+    def test_template_command_examples_rfc5737_only(self):
+        import re
+        from main import cli
+        with patch('main.check_for_update', return_value=UpdateStatus("up_to_date", 0, "")):
+            output = CliRunner().invoke(cli, ['template'], obj={}).output
+        ips = re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", output)
+        assert ips
+        _assert_rfc5737(ips)
+
+    def test_no_private_ips_in_new_files(self):
+        import re
+        for path in self.NEW_FILES:
+            ips = re.findall(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", path.read_text(encoding="utf-8"))
+            _assert_rfc5737(ips)
+
+
+class TestCsvEmptyHeaderNames:
+    """C1 residual: values under empty-named header columns are never dropped."""
+
+    REQ = "date,event_name,attacker_ips,annotation_text"
+    ROW = "2024-01-01,E,192.0.2.1,Ann"
+
+    @pytest.mark.parametrize("pad,cells", [
+        (",", ",artex"),                  # one trailing empty header name
+        (",,", ",artex,scanning"),        # two trailing empty header names
+        (",,", ",artex,"),                # value only under the first of two empty names
+        (",,", ",,scanning"),             # value only under the last of two empty names
+    ], ids=["one-empty", "two-empty", "first-of-two", "last-of-two"])
+    def test_value_under_empty_header_is_row_error(self, tmp_path, pad, cells):
+        p = _write_csv(tmp_path, self.REQ + pad + "\n" + self.ROW + cells + "\n")
+        with pytest.raises(CSVValidationError) as exc:
+            CSVProcessor().process_csv(p)
+        msg = str(exc.value)
+        assert msg.startswith("Row 2:")
+        for value in [c for c in cells.split(",") if c]:
+            assert value in msg
+
+    def test_empty_header_name_in_middle(self, tmp_path):
+        p = _write_csv(tmp_path, "date,,event_name,attacker_ips,annotation_text\n"
+                       "2024-01-01,artex,E,192.0.2.1,Ann\n")
+        with pytest.raises(CSVValidationError, match="Row 2:.*artex"):
+            CSVProcessor().process_csv(p)
+
+    @pytest.mark.parametrize("pad", [",", ",,"], ids=["one-empty", "two-empty"])
+    def test_empty_values_under_empty_header_are_valid_ddos(self, tmp_path, pad):
+        p = _write_csv(tmp_path, self.REQ + pad + "\n" + self.ROW + pad + "\n" + self.ROW + "\n")
+        result = CSVProcessor().process_csv(p)
+        assert result["invalid_rows"] == []
+        assert [(e["event_type"], e["techniques"]) for e in result["valid_events"]] == [("ddos", None)] * 2
+
+    def test_skip_invalid_continues(self, tmp_path):
+        p = _write_csv(tmp_path, self.REQ + ",,\n" + self.ROW + ",artex,scanning\n" + self.ROW + ",,\n")
+        result = CSVProcessor().process_csv(p, skip_invalid=True)
+        assert len(result["valid_events"]) == 1
+        assert result["invalid_rows"][0][0] == 2
+
+    def test_validator_direct_empty_key(self):
+        row = {"date": "2024-01-01", "event_name": "E", "attacker_ips": "192.0.2.1",
+               "annotation_text": "A", "": "artex"}
+        with pytest.raises(CSVValidationError, match="Row 3:.*artex"):
+            DDoSEventValidator().validate_row(row, 3)

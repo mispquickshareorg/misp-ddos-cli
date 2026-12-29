@@ -33,7 +33,7 @@ from src.misp_client import MISPClient, MISPClientError, MISPConnectionError
 from src.cli_interactive import InteractiveCLI
 from src.cli_bulk import BulkUploadCLI
 from src.csv_processor import CSVProcessor
-from src.auto_update import auto_update
+from src.update_check import check_for_update
 
 __version__ = "1.0.0"
 
@@ -55,7 +55,7 @@ def print_banner():
 [bold cyan]╔═══════════════════════════════════════════════════════════╗
 ║           MISP DDoS Event Management CLI v{__version__}          ║
 ║                                                           ║
-║  Streamlined DDoS Event Creation for Shared MISP         ║
+║  Streamlined DDoS and Artex Event Creation for MISP      ║
 ║  Following MISP DDoS Playbook Best Practices             ║
 ╚═══════════════════════════════════════════════════════════╝[/bold cyan]
     """
@@ -84,10 +84,11 @@ def print_banner():
 @click.pass_context
 def cli(ctx, env_file: Optional[str], debug: bool):
     """
-    MISP DDoS CLI - Create and manage DDoS events in MISP.
+    MISP DDoS CLI - Create and manage DDoS and Artex events in MISP.
     
-    Automatically checks for updates from GitHub on every run to ensure
-    you're using the latest version.
+    Checks GitHub for a newer version on startup and prints a notice if one
+    is available (it never updates anything; set MISP_CHECK_UPDATES=false
+    to disable the check).
     
     \b
     Available Commands:
@@ -133,26 +134,6 @@ def cli(ctx, env_file: Optional[str], debug: bool):
     # Ensure context object exists
     ctx.ensure_object(dict)
     
-    # Check for updates from GitHub every time the script runs
-    try:
-        console.print("[cyan]Checking for updates from GitHub...[/cyan]")
-        updated, update_message = auto_update(silent=False)
-        if updated:
-            console.print(f"[green]SUCCESS: Updated successfully - {update_message}[/green]")
-            console.print("[yellow]WARNING: Please restart the script to use the latest version[/yellow]\n")
-        else:
-            # Show the status even if no update
-            if "Already up to date" in update_message:
-                console.print(f"[green]OK: {update_message}[/green]\n")
-            elif "Git not available" in update_message or "Not a git repository" in update_message:
-                console.print(f"[dim]INFO: Auto-update skipped - {update_message}[/dim]\n")
-            else:
-                console.print(f"[dim]INFO: {update_message}[/dim]\n")
-    except Exception as e:
-        # Never fail on update check, but inform the user
-        console.print(f"[yellow]WARNING: Could not check for updates - {str(e)}[/yellow]\n")
-        logger.debug(f"Auto-update check failed: {e}")
-    
     try:
         # Load configuration
         config = Config(env_file=env_file)
@@ -180,6 +161,17 @@ def cli(ctx, env_file: Optional[str], debug: bool):
         console.print(f"[red]{str(e)}[/red]")
         logger.exception("Failed to initialize CLI")
         sys.exit(1)
+
+    # Check for a newer version (notice only; never pulls or fails the run)
+    if config.check_updates:
+        try:
+            status = check_for_update(Path(__file__).resolve().parent)
+            if status.state == "behind":
+                console.print(f"[yellow]{status.message}[/yellow]\n")
+            elif status.state == "skipped":
+                console.print(f"[dim]{status.message}[/dim]\n")
+        except Exception as e:
+            logger.debug(f"Update check failed: {e}")
 
 
 @cli.command()
@@ -271,16 +263,18 @@ def bulk(
     dry_run: bool
 ):
     """
-    Bulk upload DDoS events from CSV file.
+    Bulk upload DDoS and Artex events from CSV file.
     
     The CSV file must follow the template format (see templates/ddos_event_template.csv).
     All rows are validated before upload begins.
     
     \b
     CSV File Format:
-        • Required columns: date, event_name, attack_type, attacker_ips, 
-          victim_ip, victim_port, description
-        • Optional columns: tlp, workflow_state, attacker_ports, confidence_level
+        • Required columns: date, event_name, attacker_ips, annotation_text
+        • Optional columns: event_type (ddos or artex; blank = ddos),
+          techniques (Artex only), tlp, destination_ips, destination_ports,
+          ja3, ja3s, ja4, ja4s, ja4h, ja4x, ja4t, ja4ts, ja4ssh, jarm,
+          hassh, hasshserver
         • Use semicolon (;) to separate multiple values in array fields
     
     Examples:
@@ -294,12 +288,9 @@ def bulk(
         
         # Skip invalid rows
         python main.py bulk events.csv --skip-invalid
-        
-        # Stop on first error
-        python main.py bulk events.csv --no-continue-on-error
     
     Args:
-        CSV_FILE: Path to CSV file containing DDoS events
+        CSV_FILE: Path to CSV file containing DDoS and/or Artex events
     """
     try:
         print_banner()
@@ -327,7 +318,7 @@ def bulk(
         
         if result:
             # Exit with error if there were failures (unless dry run)
-            if not dry_run and result.get('failed'):
+            if not dry_run and (result.get('failed') or result.get('tags_incomplete')):
                 sys.exit(1)
             sys.exit(0)
         else:
@@ -359,7 +350,7 @@ def template():
     """
     Display information about the CSV template.
     
-    Shows the location of the CSV template file and field descriptions.
+    Shows the location of the CSV template files and field descriptions.
     """
     console.print("\n[bold cyan]📄 CSV Template Information[/bold cyan]\n")
     
@@ -375,6 +366,15 @@ def template():
     console.print("  • [cyan]event_name[/cyan] - Event title/name")
     console.print("  • [cyan]attacker_ips[/cyan] - Attacker/source IPs launching the attack (semicolon-separated)")
     console.print("  • [cyan]annotation_text[/cyan] - Detailed annotation text about the attack\n")
+    
+    console.print("[bold]Event Type Fields:[/bold]")
+    console.print("  • [cyan]event_type[/cyan] - [green]ddos[/green] or [green]artex[/green] [default: ddos when blank]")
+    console.print("  • [cyan]techniques[/cyan] - Artex only, semicolon-separated (key or MITRE T-ID):")
+    console.print("      [green]scanning[/green] / T1595 - Active Scanning")
+    console.print("      [green]exploitation[/green] / T1190 - Exploit Public-Facing Application")
+    console.print("      [green]brute-force[/green] / T1110 - Brute Force")
+    console.print("[dim]  Artex events get the fixed tag misp-galaxy:tool=\"ARTEX\" automatically.[/dim]")
+    console.print("[dim]  Put domains and hashes in annotation_text.[/dim]\n")
     
     console.print("[bold]Optional Fields:[/bold]")
     console.print("  • [cyan]tlp[/cyan] - TLP level (clear, green, amber, red) [default: green]")
@@ -398,17 +398,31 @@ def template():
     console.print("  • [cyan]hasshserver[/cyan] - HASSH SSH server fingerprint (32-char MD5)")
     console.print("\n[dim]Multiple fingerprints of the same type can be semicolon-separated[/dim]\n")
     
+    console.print("[bold]Templates and Samples:[/bold]")
+    console.print("  • templates/ddos_event_template.csv - DDoS template")
+    console.print("  • templates/artex_event_template.csv - Artex template")
+    console.print("  • templates/sample_events.csv - DDoS samples")
+    console.print("  • templates/sample_artex_events.csv - Artex samples")
+    console.print("  • templates/sample_mixed_events.csv - DDoS and Artex samples\n")
+    
     console.print("[bold]Example Row:[/bold]")
     console.print(
-        "[dim]2025-10-28,DDoS Botnet Attack,green,"
+        "[dim]2025-10-28,DDoS Botnet Attack,,,green,"
         "203.0.113.10;203.0.113.11,,,"
         "Large-scale DDoS attack from known botnet infrastructure[/dim]\n"
     )
     
+    console.print("[bold]Example Artex Row:[/bold]")
+    console.print(
+        "[dim]2025-10-28,Artex Scan Activity,artex,scanning;T1190,green,"
+        "192.0.2.10,,,"
+        "Scanning and exploit attempts; related domain: scanner.example.net[/dim]\n"
+    )
+    
     console.print("[bold]Example with TLS Fingerprints:[/bold]")
     console.print(
-        "[dim]2025-10-28,Encrypted C2 DDoS,amber,"
-        "198.51.100.5,10.0.0.1,443,"
+        "[dim]2025-10-28,Encrypted C2 DDoS,ddos,,amber,"
+        "198.51.100.5,192.0.2.1,443,"
         "Encrypted botnet traffic,a0e9f5d64349fb13f5e0cd8c6e6e6e6e,"
         ",t13d1516h2_8daaf615_b0da82dd[/dim]\n"
     )

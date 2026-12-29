@@ -56,6 +56,7 @@ class Config:
         self.misp_verify_ssl = self._get_bool("MISP_VERIFY_SSL", default=True)
         self.misp_timeout = self._get_int("MISP_TIMEOUT", default=30)
         self.misp_max_retries = self._get_int("MISP_MAX_RETRIES", default=3)
+        self.check_updates = self._get_bool("MISP_CHECK_UPDATES", default=True)
         
         # Logging configuration
         self.log_level = self._get_optional("LOG_LEVEL", default="INFO")
